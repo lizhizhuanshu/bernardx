@@ -546,28 +546,42 @@ int builtin_await(lua_State* L) {
 
 // --- LuaRuntime implementation ---
 
-LuaRuntime::LuaRuntime() : lua_(std::make_unique<sol::state>()), main_L_(lua_->lua_state()) {
+LuaRuntime::LuaRuntime() : core_(std::make_unique<Core>()) {
+    core_->lua_ = std::make_unique<sol::state>();
+    main_L_ = core_->lua_->lua_state();
     SetExtraspace(main_L_, this);
-    lua_->open_libraries();
+    core_->lua_->open_libraries();
 }
 
 LuaRuntime::~LuaRuntime() {
-    // Hooks + lua_close, then nothing else to do: CloseState already joined a
-    // self-owned executor before closing the state (no task can still reach
-    // it), and the remaining members never touch Lua on destruction.
+    // Hooks + lua_close + Core, then nothing left in the shell to destroy:
+    // CloseState already joined a self-owned executor before closing the
+    // state (no task can still reach it), and every remaining member is a
+    // flag or a raw pointer.
     CloseState();
 }
 
 void LuaRuntime::CloseState() {
-    if (!lua_) return;
+    if (!core_) return;
     // Hooks + registry unrefs while the state is alive (no-op once armed).
     Shutdown();
     // Join a self-owned executor BEFORE lua_close — the order the old
     // member-destruction sequence had: a task still queued on it may touch
     // the state.
-    owned_executor_.reset();
-    lua_.reset();  // ~sol::state -> lua_close: frees the whole Lua heap
+    core_->owned_executor_.reset();
+    core_->lua_.reset();  // ~sol::state -> lua_close: frees the whole Lua heap
     main_L_ = nullptr;
+    // Then everything else the run owned, refcount be damned: a stranded ref
+    // only ever gets to keep the shell (see the members in lua_runtime.h).
+    // Detach Core under the unhandled-error lock so a concurrent
+    // TakeUnhandledError() — callable from any thread — sees either the whole
+    // Core or none, and destroy it once the lock is gone (its destructors
+    // run library/extension code of their own).
+    std::unique_ptr<Core> dead;
+    {
+        std::lock_guard lock(unhandled_error_mutex_);
+        dead = std::move(core_);
+    }
 }
 
 // --- LuaRef ---
@@ -619,15 +633,18 @@ LuaRuntime::Ptr LuaRuntime::FromLuaState(lua_State* L) {
 }
 
 // --- Configuration accessors ---
+// Closed shell: nothing registered is left, so every lookup misses.
 
 std::optional<lua_CFunction> LuaRuntime::find_c_module(const std::string& name) const {
-    auto it = c_modules_.find(name);
-    return it != c_modules_.end() ? std::optional(it->second) : std::nullopt;
+    if (!core_) return std::nullopt;
+    auto it = core_->c_modules_.find(name);
+    return it != core_->c_modules_.end() ? std::optional(it->second) : std::nullopt;
 }
 
 std::shared_ptr<LuaLibrary> LuaRuntime::find_library(const std::string& name) const {
-    auto it = libraries_.find(name);
-    return it != libraries_.end() ? it->second : nullptr;
+    if (!core_) return nullptr;
+    auto it = core_->libraries_.find(name);
+    return it != core_->libraries_.end() ? it->second : nullptr;
 }
 
 // --- Setup ---
@@ -638,17 +655,17 @@ void LuaRuntime::Setup(lua_State* main_L) {
     // disturbs the registry free list that user code observes through
     // luaL_ref slot reuse (see ReleaseRefsBatch).
     lua_newtable(main_L);
-    pending_co_table_ref_ = luaL_ref(main_L, LUA_REGISTRYINDEX);
+    core_->pending_co_table_ref_ = luaL_ref(main_L, LUA_REGISTRYINDEX);
 
     SetupBuiltins(main_L);
 
-    for (size_t i = 0; i < extensions_.size(); ++i) {
+    for (size_t i = 0; i < core_->extensions_.size(); ++i) {
         try {
-            extensions_[i]->OnInit(main_L);
+            core_->extensions_[i]->OnInit(main_L);
         } catch (...) {
             for (size_t j = 0; j < i; ++j) {
                 try {
-                    extensions_[j]->OnShutdown(main_L);
+                    core_->extensions_[j]->OnShutdown(main_L);
                 } catch (...) {
                 }
             }
@@ -706,7 +723,7 @@ void LuaRuntime::SetupBuiltins(lua_State* main_L) {
 }
 
 void LuaRuntime::SetupCustomRequire(lua_State* main_L) {
-    if (!code_provider_ && c_modules_.empty() && libraries_.empty()) return;
+    if (!core_->code_provider_ && core_->c_modules_.empty() && core_->libraries_.empty()) return;
 
     lua_getglobal(main_L, "package");
     lua_newtable(main_L);
@@ -716,7 +733,7 @@ void LuaRuntime::SetupCustomRequire(lua_State* main_L) {
     lua_pushcfunction(main_L, custom_require);
     lua_setglobal(main_L, "require");
 
-    if (code_provider_) {
+    if (core_->code_provider_) {
         lua_pushcfunction(main_L, custom_loadfile);
         lua_setglobal(main_L, "loadfile");
         lua_pushcfunction(main_L, custom_readfile);
@@ -764,11 +781,11 @@ void LuaRuntime::PushResumeDirect(AsyncHandle handle, std::function<int(lua_Stat
     auto* self = this;
     executor_->schedule([self, handle, fn = std::move(fn)]() mutable {
         if (self->shutting_down_.load(std::memory_order_acquire)) return;
-        auto it = self->pending_.find(handle);
-        if (it == self->pending_.end()) return;
+        auto it = self->core_->pending_.find(handle);
+        if (it == self->core_->pending_.end()) return;
         auto* co = it->second.co;
         self->UnpinPendingCo(handle);
-        self->pending_.erase(it);
+        self->core_->pending_.erase(it);
         if (!self->CheckResumable(co, handle)) return;
         int nresults = fn(co);
         int actual_nresults = 0;
@@ -852,7 +869,7 @@ void LuaRuntime::ProcessTask(TaskRequest task) {
     int nresults = 0;
     int status = lua_resume(co, main_L_, nargs, &nresults);
 
-    completions_[co] = std::move(task.promise);
+    core_->completions_[co] = std::move(task.promise);
 
     if (status != LUA_YIELD) {
         MaybeRecycleCo(co, status, nresults);
@@ -941,9 +958,9 @@ void LuaRuntime::ProcessLoadFileRun(std::string source, std::string filename, As
 // --- Yield support ---
 
 AsyncHandle LuaRuntime::PreYield(lua_State* co) {
-    auto handle = timer_mgr_->NextHandle();
+    auto handle = core_->timer_mgr_->NextHandle();
     PinPendingCo(handle, co);
-    pending_[handle] = {co};
+    core_->pending_[handle] = {co};
     return handle;
 }
 
@@ -951,14 +968,14 @@ void LuaRuntime::PinPendingCo(AsyncHandle handle, lua_State* co) {
     // Runs on the coroutine's own stack, before the yield: lua_yieldk keeps
     // whatever is below, and the pushes here are balanced, so the suspended
     // stack is unchanged.
-    lua_rawgeti(co, LUA_REGISTRYINDEX, pending_co_table_ref_);
+    lua_rawgeti(co, LUA_REGISTRYINDEX, core_->pending_co_table_ref_);
     lua_pushthread(co);
     lua_rawseti(co, -2, static_cast<lua_Integer>(handle));
     lua_pop(co, 1);
 }
 
 void LuaRuntime::UnpinPendingCo(AsyncHandle handle) {
-    lua_rawgeti(main_L_, LUA_REGISTRYINDEX, pending_co_table_ref_);
+    lua_rawgeti(main_L_, LUA_REGISTRYINDEX, core_->pending_co_table_ref_);
     lua_pushnil(main_L_);
     lua_rawseti(main_L_, -2, static_cast<lua_Integer>(handle));
     lua_pop(main_L_, 1);
@@ -1011,15 +1028,15 @@ void LuaRuntime::Interrupt() {
     executor_->schedule([self]() {
         if (self->shutting_down_.load(std::memory_order_acquire)) return;
 
-        decltype(self->completions_) saved;
-        std::swap(self->completions_, saved);
+        decltype(self->core_->completions_) saved;
+        std::swap(self->core_->completions_, saved);
         self->LogDroppedScriptCos("interrupt");
-        for (auto& [handle, entry] : self->pending_) {
+        for (auto& [handle, entry] : self->core_->pending_) {
             self->UnpinPendingCo(handle);
         }
-        self->pending_.clear();
+        self->core_->pending_.clear();
 
-        self->timer_mgr_->CancelAll(self->main_L_);
+        self->core_->timer_mgr_->CancelAll(self->main_L_);
 
         // Capture every suspension point BEFORE releasing or settling: the
         // executor is single-threaded, so every co in completions_ is
@@ -1048,7 +1065,7 @@ void LuaRuntime::Interrupt() {
         // so nothing pool-owned is running or mid-acquire here; coroutines
         // that park only AFTER this pass (post-ClearInterrupt cleanups) are
         // untouched and keep their pending_ resumes.
-        self->co_pool_->ReleaseAll();
+        self->core_->co_pool_->ReleaseAll();
 
         // Complete BOTH handler kinds: a dropped std::function handler
         // (CallAsync/CallWithCallback completions) destroys an unfulfilled
@@ -1096,22 +1113,24 @@ void LuaRuntime::BeginShutdown() {
 void LuaRuntime::RunTeardownHooks() {
     // Idempotent guard shared with Shutdown(): the recycle path schedules
     // this while the executor lives, and the destructor's Shutdown() (if it
-    // ever runs the body) must not fire the hooks a second time.
+    // ever runs the body) must not fire the hooks a second time. A closed
+    // shell has no hooks left to run either way.
+    if (!core_) return;
     bool expected = false;
     if (!teardown_hooks_done_.compare_exchange_strong(
             expected, true, std::memory_order_acq_rel)) {
         return;
     }
-    for (auto& ext : extensions_) {
+    for (auto& ext : core_->extensions_) {
         ext->OnShutdown(main_L_);
     }
-    for (auto& [name, lib] : libraries_) {
+    for (auto& [name, lib] : core_->libraries_) {
         lib->Close(main_L_);
     }
 }
 
 bool LuaRuntime::RunTeardownHooksSync() {
-    if (teardown_hooks_done_.load(std::memory_order_acquire)) return true;
+    if (!core_ || teardown_hooks_done_.load(std::memory_order_acquire)) return true;
     std::promise<void> done;
     auto fut = done.get_future();
     bool scheduled = executor_->schedule([this, &done]() {
@@ -1129,19 +1148,19 @@ bool LuaRuntime::RunTeardownHooksSync() {
 void LuaRuntime::Shutdown() {
     if (shutting_down_.exchange(true, std::memory_order_acq_rel)) return;
 
-    decltype(completions_) saved;
-    std::swap(completions_, saved);
+    decltype(core_->completions_) saved;
+    std::swap(core_->completions_, saved);
     // Reached with pending_ intact only on the direct teardown path (no
     // preceding Interrupt pass — e.g. raw runtime destruction); the task
     // recycle path logs in Interrupt's completion pass instead.
     LogDroppedScriptCos("shutdown");
-    for (auto& [handle, entry] : pending_) {
+    for (auto& [handle, entry] : core_->pending_) {
         UnpinPendingCo(handle);
     }
-    pending_.clear();
-    if (pending_co_table_ref_ != LUA_NOREF) {
-        luaL_unref(main_L_, LUA_REGISTRYINDEX, pending_co_table_ref_);
-        pending_co_table_ref_ = LUA_NOREF;
+    core_->pending_.clear();
+    if (core_->pending_co_table_ref_ != LUA_NOREF) {
+        luaL_unref(main_L_, LUA_REGISTRYINDEX, core_->pending_co_table_ref_);
+        core_->pending_co_table_ref_ = LUA_NOREF;
     }
 
     RunTeardownHooks();
@@ -1157,11 +1176,11 @@ void LuaRuntime::Shutdown() {
         }, handler);
     }
 
-    if (timer_mgr_) {
-        timer_mgr_->CancelAll(main_L_);
+    if (core_->timer_mgr_) {
+        core_->timer_mgr_->CancelAll(main_L_);
     }
-    if (co_pool_) {
-        co_pool_->Shutdown(main_L_);
+    if (core_->co_pool_) {
+        core_->co_pool_->Shutdown(main_L_);
     }
     SetExtraspace(main_L_, nullptr);
 }
@@ -1173,7 +1192,7 @@ bool LuaRuntime::CallWithCallback(lua_State* co, int nargs, std::function<void(S
     int status = lua_resume(co, main_L_, nargs, &nresults);
 
     if (status == LUA_YIELD) {
-        completions_[co] = std::move(on_complete);
+        core_->completions_[co] = std::move(on_complete);
         return true;
     }
 
@@ -1198,19 +1217,19 @@ bool LuaRuntime::CallWithCallback(lua_State* co, int nargs, std::function<void(S
 }
 
 void LuaRuntime::CancelCall(lua_State* co) {
-    completions_.erase(co);
+    core_->completions_.erase(co);
     // Drop any pending async entry that references this coroutine. Otherwise a
     // late completion (e.g. a WDA call that already fired) would DoResume a
     // coroutine that has been released and possibly reused by another node,
     // corrupting that node's Enter/Tick state.
-    for (auto it = pending_.begin(); it != pending_.end(); ) {
+    for (auto it = core_->pending_.begin(); it != core_->pending_.end(); ) {
         if (it->second.co == co) {
             // Also cancel a pending sleep timer owned by this coroutine:
             // otherwise the stale timer fires later, misses in pending_,
             // and logs a misleading "invalid handle" error.
-            timer_mgr_->CancelTimer(it->first);
+            core_->timer_mgr_->CancelTimer(it->first);
             UnpinPendingCo(it->first);
-            it = pending_.erase(it);
+            it = core_->pending_.erase(it);
         } else {
             ++it;
         }
@@ -1222,31 +1241,33 @@ void LuaRuntime::CancelCall(lua_State* co) {
 
 void LuaRuntime::ReleaseCoroutine(lua_State* co) {
     // Pool guards ownership: script-created coroutines pass through untouched.
-    co_pool_->Release(co);
+    core_->co_pool_->Release(co);
 }
 
 void LuaRuntime::RecordUnhandledError(ScriptErrorDetail detail) {
     spdlog::error("LuaRuntime: unhandled coroutine error: {} (at {}:{})",
                   detail.message, detail.source, detail.line);
     std::lock_guard lock(unhandled_error_mutex_);
-    if (!unhandled_error_.has_value()) {
-        unhandled_error_ = std::move(detail);
+    if (!core_) return;  // closed: nobody can take it any more
+    if (!core_->unhandled_error_.has_value()) {
+        core_->unhandled_error_ = std::move(detail);
     }
 }
 
 std::optional<ScriptErrorDetail> LuaRuntime::TakeUnhandledError() {
     std::lock_guard lock(unhandled_error_mutex_);
-    auto detail = std::move(unhandled_error_);
-    unhandled_error_.reset();
+    if (!core_) return std::nullopt;
+    auto detail = std::move(core_->unhandled_error_);
+    core_->unhandled_error_.reset();
     return detail;
 }
 
 void LuaRuntime::CleanupStalePendings(lua_State* co) {
-    for (auto it = pending_.begin(); it != pending_.end();) {
+    for (auto it = core_->pending_.begin(); it != core_->pending_.end();) {
         if (it->second.co == co) {
-            timer_mgr_->CancelTimer(it->first);
+            core_->timer_mgr_->CancelTimer(it->first);
             UnpinPendingCo(it->first);
-            it = pending_.erase(it);
+            it = core_->pending_.erase(it);
         } else {
             ++it;
         }
@@ -1255,12 +1276,12 @@ void LuaRuntime::CleanupStalePendings(lua_State* co) {
 
 void LuaRuntime::LogDroppedScriptCos(const char* where) {
     size_t dropped = 0;
-    for (auto& [handle, entry] : pending_) {
+    for (auto& [handle, entry] : core_->pending_) {
         // Same suspension-point contract as the Interrupt detail walk: the
         // executor is single-threaded, so every parked co here is suspended
         // at a yield and its stack is intact. Skip non-yielding entries (the
         // script resumed/closed it out from under the pending op).
-        if (!co_pool_ || co_pool_->Owns(entry.co) ||
+        if (!core_->co_pool_ || core_->co_pool_->Owns(entry.co) ||
             lua_status(entry.co) != LUA_YIELD) {
             continue;
         }
@@ -1299,11 +1320,11 @@ bool LuaRuntime::CheckResumable(lua_State* co, AsyncHandle handle) {
 // --- Coroutine completion callback ---
 
 void LuaRuntime::SetCoCompleteCallback(lua_State* co, std::function<void(ScriptResult)> cb) {
-    completions_[co] = std::move(cb);
+    core_->completions_[co] = std::move(cb);
 }
 
 void LuaRuntime::RemoveCoCompleteCallback(lua_State* co) {
-    completions_.erase(co);
+    core_->completions_.erase(co);
 }
 
 void LuaRuntime::MaybeRecycleCo(lua_State* co, int status, int nresults) {
@@ -1317,14 +1338,14 @@ void LuaRuntime::MaybeRecycleCo(lua_State* co, int status, int nresults) {
         // resume a dead (or pool-recycled) coroutine under the same pointer.
         CleanupStalePendings(co);
 
-        auto it = completions_.find(co);
-        if (it != completions_.end()) {
+        auto it = core_->completions_.find(co);
+        if (it != core_->completions_.end()) {
             ScriptResult result;
             result.status = status;
             result.error_detail = detail;
             result.error = detail.message;
             auto handler = std::move(it->second);
-            completions_.erase(it);
+            core_->completions_.erase(it);
             ReleaseCoroutine(co);
             std::visit(overloaded{
                 [&](async_simple::Promise<ScriptResult>& p) { p.setValue(std::move(result)); },
@@ -1348,10 +1369,10 @@ void LuaRuntime::MaybeRecycleCo(lua_State* co, int status, int nresults) {
             result.values = PeekValues(co, nresults);
         }
 
-        auto it = completions_.find(co);
-        if (it != completions_.end()) {
+        auto it = core_->completions_.find(co);
+        if (it != core_->completions_.end()) {
             auto handler = std::move(it->second);
-            completions_.erase(it);
+            core_->completions_.erase(it);
             ReleaseCoroutine(co);
             std::visit(overloaded{
                 [&](async_simple::Promise<ScriptResult>& p) { p.setValue(std::move(result)); },
@@ -1365,14 +1386,14 @@ void LuaRuntime::MaybeRecycleCo(lua_State* co, int status, int nresults) {
 
 LuaRuntime::ResumeResult LuaRuntime::DoResume(AsyncHandle handle, std::vector<LuaValue> args) {
     lua_State* co = nullptr;
-    auto it = pending_.find(handle);
-    if (it == pending_.end()) {
+    auto it = core_->pending_.find(handle);
+    if (it == core_->pending_.end()) {
         spdlog::error("LuaRuntime::DoResume: invalid handle {}", handle);
         return {nullptr, LUA_ERRRUN};
     }
     co = it->second.co;
     UnpinPendingCo(handle);
-    pending_.erase(it);
+    core_->pending_.erase(it);
 
     if (!CheckResumable(co, handle)) {
         return {co, LUA_ERRRUN};
@@ -1530,14 +1551,15 @@ LuaRuntime::Builder& LuaRuntime::Builder::RegisterLibrary(std::shared_ptr<LuaLib
 }
 
 LuaRuntime::Builder& LuaRuntime::Builder::InheritFrom(LuaRuntime* parent) {
-    if (!parent) return *this;
-    for (auto& [name, openf] : parent->c_modules_) {
+    // A closed parent (CloseState ran) has nothing left to hand down.
+    if (!parent || !parent->core_) return *this;
+    for (auto& [name, openf] : parent->core_->c_modules_) {
         c_modules_[name] = openf;
     }
-    for (auto& [name, lib] : parent->libraries_) {
+    for (auto& [name, lib] : parent->core_->libraries_) {
         libraries_[name] = lib;  // shared_ptr copy — shared ownership
     }
-    for (auto& ext : parent->extensions_) {
+    for (auto& ext : parent->core_->extensions_) {
         extensions_.push_back(ext);  // shared ownership
     }
     return *this;
@@ -1547,22 +1569,22 @@ LuaRuntime::Ptr LuaRuntime::Builder::Create() {
     auto rt = std::shared_ptr<LuaRuntime>(new LuaRuntime());
 
     if (!executor_) {
-        rt->owned_executor_ = std::make_unique<async_simple::executors::SimpleExecutor>(1);
-        rt->executor_ = rt->owned_executor_.get();
+        rt->core_->owned_executor_ = std::make_unique<async_simple::executors::SimpleExecutor>(1);
+        rt->executor_ = rt->core_->owned_executor_.get();
     } else {
         rt->executor_ = executor_;
     }
 
     auto* self = rt.get();
-    rt->co_pool_ = std::make_unique<CoroutinePool>(rt->main_L_,
+    rt->core_->co_pool_ = std::make_unique<CoroutinePool>(rt->main_L_,
         [self](lua_State* co) { LuaRuntime::SetExtraspace(co, self); });
-    rt->timer_mgr_ = std::make_unique<TimerManager>(
+    rt->core_->timer_mgr_ = std::make_unique<TimerManager>(
         rt->executor_,
         [self](AsyncHandle handle) {
             if (self->paused_.load(std::memory_order_acquire)) {
                 // Paused: a sleeping coroutine must NOT resume until the
                 // runtime resumes. Re-arm a short retry instead of resuming.
-                self->timer_mgr_->AddSleepTimer(NowMs() + 20, handle);
+                self->core_->timer_mgr_->AddSleepTimer(NowMs() + 20, handle);
             } else {
                 self->DoResume(handle, {});
             }

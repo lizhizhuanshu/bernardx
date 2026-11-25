@@ -86,7 +86,10 @@ public:
     async_simple::coro::Lazy<ScriptResult> RunScript(const std::string& script);
     async_simple::coro::Lazy<ScriptResult> RunFile(const std::string& filename);
     async_simple::coro::Lazy<ScriptResult> CallFunction(int fn_ref, std::vector<LuaValue> args = {});
-    sol::state& lua() { return *lua_; }
+    // Executor-thread accessors below (lua(), the timer and coroutine-pool
+    // helpers) all dereference core_: valid only while the run is alive, i.e.
+    // on the Lua executor or before Release — never on a closed shell.
+    sol::state& lua() { return *core_->lua_; }
 
     // --- Async coroutine API (executor thread only) ---
 
@@ -126,7 +129,7 @@ public:
 
     // --- Coroutine pool ---
 
-    [[nodiscard]] lua_State* AcquireCoroutine() { return co_pool_->Acquire(); }
+    [[nodiscard]] lua_State* AcquireCoroutine() { return core_->co_pool_->Acquire(); }
     // Recycle a coroutine to the pool. Coroutine-owned states only: a
     // script-created coroutine (coroutine.create) that used an engine async op
     // also reaches this path — it is left untouched, never reset/pooled.
@@ -143,19 +146,21 @@ public:
     // be dropped on the floor and the run falsely reported success.
     // RecordUnhandledError (executor thread) parks the first such error;
     // TakeUnhandledError (any thread) atomically reads and clears it so the
-    // host can fail the run.
+    // host can fail the run. Both are no-ops on a closed shell.
     void RecordUnhandledError(ScriptErrorDetail detail);
     [[nodiscard]] std::optional<ScriptErrorDetail> TakeUnhandledError();
-    std::shared_ptr<CodeProvider> shared_code_provider() const { return code_provider_; }
-    void set_shared_code_provider(std::shared_ptr<CodeProvider> provider) { code_provider_ = std::move(provider); }
+    // On a closed shell the provider getters return nullptr and the setters
+    // are no-ops.
+    std::shared_ptr<CodeProvider> shared_code_provider() const { return core_ ? core_->code_provider_ : nullptr; }
+    void set_shared_code_provider(std::shared_ptr<CodeProvider> provider) { if (core_) core_->code_provider_ = std::move(provider); }
 
-    std::shared_ptr<ResourceProvider> shared_resource_provider() const { return resource_provider_; }
-    void set_shared_resource_provider(std::shared_ptr<ResourceProvider> provider) { resource_provider_ = std::move(provider); }
+    std::shared_ptr<ResourceProvider> shared_resource_provider() const { return core_ ? core_->resource_provider_ : nullptr; }
+    void set_shared_resource_provider(std::shared_ptr<ResourceProvider> provider) { if (core_) core_->resource_provider_ = std::move(provider); }
 
     // --- Internal accessors (used by builtin helpers in .cc) ---
 
-    CodeProvider* code_provider() const { return code_provider_.get(); }
-    ResourceProvider* resource_provider() const { return resource_provider_.get(); }
+    CodeProvider* code_provider() const { return core_ ? core_->code_provider_.get() : nullptr; }
+    ResourceProvider* resource_provider() const { return core_ ? core_->resource_provider_.get() : nullptr; }
     async_simple::Executor* executor() const { return executor_; }
     lua_State* main_state() const { return main_L_; }
     std::optional<lua_CFunction> find_c_module(const std::string& name) const;
@@ -166,13 +171,13 @@ public:
     void PushLoadFileRun(AsyncHandle handle, std::string source, std::string filename);
 
     void AddSleepTimer(int64_t deadline_ms, AsyncHandle handle) {
-        timer_mgr_->AddSleepTimer(deadline_ms, handle);
+        core_->timer_mgr_->AddSleepTimer(deadline_ms, handle);
     }
     AsyncHandle AddTimeoutTimer(int64_t deadline_ms, int fn_ref) {
-        return timer_mgr_->AddTimeoutTimer(deadline_ms, fn_ref);
+        return core_->timer_mgr_->AddTimeoutTimer(deadline_ms, fn_ref);
     }
     void CancelTimer(AsyncHandle handle) {
-        timer_mgr_->CancelTimer(handle);
+        core_->timer_mgr_->CancelTimer(handle);
     }
 
     void Interrupt();
@@ -217,8 +222,14 @@ public:
     // stranded ref kept the whole run's Lua heap alive for the life of the
     // process (2026-11-25: SpringBoard at 845MB, jetsam highwater, after 22
     // debug runs). The recycle path therefore must not rely on ~LuaRuntime:
-    // it calls this once the executor is gone. Idempotent. Afterwards stranded
-    // refs retain only this gate-checking shell (no Lua heap).
+    // it calls this once the executor is gone. Idempotent.
+    // Frees the WHOLE run, not just the Lua heap: Core goes too (libraries,
+    // extensions, providers, maps, timers, coroutine pool). What stranded
+    // refs retain is the shell alone — the flags and raw pointers declared
+    // next to core_ below: 144 B in two blocks on the macOS host build.
+    // Until that split the shell still owned Core, and every run with a
+    // single yield stranded 1.3KB in 20 blocks. A run that never yields
+    // strands nothing, and its shell is freed with the last ref as usual.
     // Same contract as the old destructor: nothing else may be running on the
     // state (an externally injected executor must already be stopped).
     void CloseState();
@@ -293,12 +304,13 @@ private:
     void SetupCustomRequire(lua_State* main_L);
 
     // Configuration setters (used by Builder)
-    void SetCodeProvider(std::shared_ptr<CodeProvider> provider) { code_provider_ = std::move(provider); }
-    void SetResourceProvider(std::shared_ptr<ResourceProvider> provider) { resource_provider_ = std::move(provider); }
+    // Builder-facing setters (Builder::Create only, so Core is alive).
+    void SetCodeProvider(std::shared_ptr<CodeProvider> provider) { core_->code_provider_ = std::move(provider); }
+    void SetResourceProvider(std::shared_ptr<ResourceProvider> provider) { core_->resource_provider_ = std::move(provider); }
     void SetExecutor(async_simple::Executor* executor) { executor_ = executor; }
-    void SetCModules(std::unordered_map<std::string, lua_CFunction> modules) { c_modules_ = std::move(modules); }
-    void SetExtensions(std::vector<std::shared_ptr<LuaExtension>> extensions) { extensions_ = std::move(extensions); }
-    void SetLibraries(std::unordered_map<std::string, std::shared_ptr<LuaLibrary>> libraries) { libraries_ = std::move(libraries); }
+    void SetCModules(std::unordered_map<std::string, lua_CFunction> modules) { core_->c_modules_ = std::move(modules); }
+    void SetExtensions(std::vector<std::shared_ptr<LuaExtension>> extensions) { core_->extensions_ = std::move(extensions); }
+    void SetLibraries(std::unordered_map<std::string, std::shared_ptr<LuaLibrary>> libraries) { core_->libraries_ = std::move(libraries); }
 
     // Task processing (executor thread only)
     void ProcessTask(TaskRequest task);
@@ -352,34 +364,64 @@ private:
     bool CheckResumable(lua_State* co, AsyncHandle handle);
 
     // --- Members ---
+    //
+    // Two tiers on purpose. What a stranded FromLuaState ref may pin is the
+    // SHELL (this object plus its control block), and nothing bigger: all it
+    // can do is keep ~LuaRuntime from running, and CloseState() has already
+    // done that work by then. Everything a run owns therefore lives in Core,
+    // which CloseState() frees whatever the refcount says. Keep the shell to
+    // flags, raw pointers and the one mutex below — a member here that owns
+    // so much as one std::string is a per-run leak again. bernard-engine's
+    // runtime_recycle_test fails on that: it counts live operator-new bytes
+    // across recycled runs.
 
-    std::unique_ptr<sol::state> lua_;
+    // Raw, non-owning views of the run, kept OUT of Core so that the
+    // accessors need no Core dereference: a reader on another thread sees at
+    // worst a stale pointer, never freed memory. CloseState() nulls main_L_;
+    // executor_ belongs to whoever injected it (owned_executor_ when nobody
+    // did) and every path that would use it sits behind a shutting_down_
+    // gate.
     lua_State* main_L_ = nullptr;
-
-    std::shared_ptr<CodeProvider> code_provider_;
-    std::shared_ptr<ResourceProvider> resource_provider_;
-    std::vector<std::shared_ptr<LuaExtension>> extensions_;
     async_simple::Executor* executor_ = nullptr;
 
-    std::unique_ptr<async_simple::Executor> owned_executor_;
-    std::unordered_map<std::string, lua_CFunction> c_modules_;
-    std::unordered_map<std::string, std::shared_ptr<LuaLibrary>> libraries_;
-
+    // Gate flags. In the shell because every Push* gate reads them BEFORE it
+    // touches Core, and `core_ == nullptr` implies shutting_down_ (Shutdown()
+    // arms it first), so a straggler that gets past a gate finds a live Core.
     std::atomic<bool> shutting_down_{false};
     std::atomic<bool> teardown_hooks_done_{false};
     std::atomic<bool> interrupted_{false};
     std::atomic<bool> paused_{false};
-    std::unordered_map<AsyncHandle, PendingEntry> pending_;
-    // Registry slot of the pin table used by PinPendingCo/UnpinPendingCo.
-    int pending_co_table_ref_ = LUA_NOREF;
 
-    std::unique_ptr<TimerManager> timer_mgr_;
-    std::unique_ptr<CoroutinePool> co_pool_;
+    // Per-run state. Owned by the shell alone; freed by CloseState().
+    struct Core {
+        std::unique_ptr<sol::state> lua_;
 
-    std::unordered_map<lua_State*, CompletionHandler> completions_;
+        std::shared_ptr<CodeProvider> code_provider_;
+        std::shared_ptr<ResourceProvider> resource_provider_;
+        std::vector<std::shared_ptr<LuaExtension>> extensions_;
 
-    // See RecordUnhandledError / TakeUnhandledError. Guarded by the mutex
-    // because Take runs on the host thread while Record runs on the executor.
+        std::unique_ptr<async_simple::Executor> owned_executor_;
+        std::unordered_map<std::string, lua_CFunction> c_modules_;
+        std::unordered_map<std::string, std::shared_ptr<LuaLibrary>> libraries_;
+
+        std::unordered_map<AsyncHandle, PendingEntry> pending_;
+        // Registry slot of the pin table used by PinPendingCo/UnpinPendingCo.
+        int pending_co_table_ref_ = LUA_NOREF;
+
+        std::unique_ptr<TimerManager> timer_mgr_;
+        std::unique_ptr<CoroutinePool> co_pool_;
+
+        std::unordered_map<lua_State*, CompletionHandler> completions_;
+
+        // See RecordUnhandledError / TakeUnhandledError.
+        std::optional<ScriptErrorDetail> unhandled_error_;
+    };
+    std::unique_ptr<Core> core_;
+
+    // Guards unhandled_error_ (in Core) AND the core_ pointer itself: Take is
+    // documented callable from any thread, so it has to stay safe after
+    // CloseState() — it takes this lock before it looks at core_, and
+    // CloseState() moves core_ out under the same lock. Hence it lives in the
+    // shell, the one thing a closed runtime still owns.
     std::mutex unhandled_error_mutex_;
-    std::optional<ScriptErrorDetail> unhandled_error_;
 };
