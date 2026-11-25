@@ -552,10 +552,22 @@ LuaRuntime::LuaRuntime() : lua_(std::make_unique<sol::state>()), main_L_(lua_->l
 }
 
 LuaRuntime::~LuaRuntime() {
-    // Shutdown first (calls extensions/libraries OnShutdown/Close while Lua state alive).
+    // Hooks + lua_close, then nothing else to do: CloseState already joined a
+    // self-owned executor before closing the state (no task can still reach
+    // it), and the remaining members never touch Lua on destruction.
+    CloseState();
+}
+
+void LuaRuntime::CloseState() {
+    if (!lua_) return;
+    // Hooks + registry unrefs while the state is alive (no-op once armed).
     Shutdown();
-    // Then destroy executor (joins its thread) — no more tasks can reference Lua state.
+    // Join a self-owned executor BEFORE lua_close — the order the old
+    // member-destruction sequence had: a task still queued on it may touch
+    // the state.
     owned_executor_.reset();
+    lua_.reset();  // ~sol::state -> lua_close: frees the whole Lua heap
+    main_L_ = nullptr;
 }
 
 // --- LuaRef ---

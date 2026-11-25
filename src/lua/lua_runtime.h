@@ -210,6 +210,19 @@ public:
     // thread; SUI's OnShutdown is pure JNI and thread-safe.
     bool RunTeardownHooksSync();
 
+    // Close the Lua state NOW, whatever the shared_ptr refcount says. lua_yield
+    // leaves by longjmp, so a `Ptr rt = FromLuaState(L)` local that is still
+    // alive at a yield point is never destroyed — one stranded strong ref per
+    // async call. The runtime is per-run, not a singleton, so a single
+    // stranded ref kept the whole run's Lua heap alive for the life of the
+    // process (2026-11-25: SpringBoard at 845MB, jetsam highwater, after 22
+    // debug runs). The recycle path therefore must not rely on ~LuaRuntime:
+    // it calls this once the executor is gone. Idempotent. Afterwards stranded
+    // refs retain only this gate-checking shell (no Lua heap).
+    // Same contract as the old destructor: nothing else may be running on the
+    // state (an externally injected executor must already be stopped).
+    void CloseState();
+
     // Count hook armed on the main state in SetupBuiltins (inherited by every
     // Lua thread — lstate.c's lua_newthread copies hook and extraspace). When
     // the runtime is interrupted/shutting down it yields the running coroutine
