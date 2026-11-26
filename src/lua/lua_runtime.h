@@ -215,21 +215,24 @@ public:
     // thread; SUI's OnShutdown is pure JNI and thread-safe.
     bool RunTeardownHooksSync();
 
-    // Close the Lua state NOW, whatever the shared_ptr refcount says. lua_yield
-    // leaves by longjmp, so a `Ptr rt = FromLuaState(L)` local that is still
-    // alive at a yield point is never destroyed — one stranded strong ref per
-    // async call. The runtime is per-run, not a singleton, so a single
-    // stranded ref kept the whole run's Lua heap alive for the life of the
-    // process (2026-11-25: SpringBoard at 845MB, jetsam highwater, after 22
-    // debug runs). The recycle path therefore must not rely on ~LuaRuntime:
-    // it calls this once the executor is gone. Idempotent.
+    // Close the Lua state NOW, whatever the shared_ptr refcount says. With Lua
+    // compiled as C (BERNARDX_LUA_AS_CXX=OFF) lua_yield leaves by longjmp, so
+    // a `Ptr rt = FromLuaState(L)` local alive at a yield point is never
+    // destroyed — one stranded strong ref per async call. The runtime is
+    // per-run, not a singleton, so a single stranded ref kept the whole run's
+    // Lua heap alive for the life of the process (2026-11-25: SpringBoard at
+    // 845MB, jetsam highwater, after 22 debug runs). With Lua compiled as C++
+    // (the default) the yield unwinds that frame and `rt` is destroyed. This
+    // stays either way: the recycle path must not depend on the refcount —
+    // an async chain that is still in flight at Release() holds one, on
+    // purpose — so it calls this once the executor is gone. Idempotent.
     // Frees the WHOLE run, not just the Lua heap: Core goes too (libraries,
-    // extensions, providers, maps, timers, coroutine pool). What stranded
-    // refs retain is the shell alone — the flags and raw pointers declared
-    // next to core_ below: 144 B in two blocks on the macOS host build.
-    // Until that split the shell still owned Core, and every run with a
-    // single yield stranded 1.3KB in 20 blocks. A run that never yields
-    // strands nothing, and its shell is freed with the last ref as usual.
+    // extensions, providers, maps, timers, coroutine pool). In the C build a
+    // stranded ref retains the shell alone — the flags and raw pointers
+    // declared next to core_ below: 144 B in two blocks on the macOS host
+    // build; until the shell/Core split the shell still owned Core, and every
+    // run with a single yield stranded 1.3KB in 20 blocks. In the C++ build a
+    // run leaves nothing.
     // Same contract as the old destructor: nothing else may be running on the
     // state (an externally injected executor must already be stopped).
     void CloseState();
@@ -365,15 +368,18 @@ private:
 
     // --- Members ---
     //
-    // Two tiers on purpose. What a stranded FromLuaState ref may pin is the
-    // SHELL (this object plus its control block), and nothing bigger: all it
-    // can do is keep ~LuaRuntime from running, and CloseState() has already
-    // done that work by then. Everything a run owns therefore lives in Core,
-    // which CloseState() frees whatever the refcount says. Keep the shell to
-    // flags, raw pointers and the one mutex below — a member here that owns
-    // so much as one std::string is a per-run leak again. bernard-engine's
-    // runtime_recycle_test fails on that: it counts live operator-new bytes
-    // across recycled runs.
+    // Two tiers on purpose. With Lua compiled as C a FromLuaState ref can be
+    // stranded at a yield (lua_yield longjmps past its frame), and what such a
+    // ref may pin is the SHELL (this object plus its control block), and
+    // nothing bigger: all it can do is keep ~LuaRuntime from running, and
+    // CloseState() has already done that work by then. Everything a run owns
+    // therefore lives in Core, which CloseState() frees whatever the refcount
+    // says. With Lua compiled as C++ (the default) no ref is stranded and the
+    // shell dies with the last one like any other object; the split stays as
+    // the floor for the C build. Keep the shell to flags, raw pointers and the
+    // one mutex below — a member here that owns so much as one std::string is
+    // a per-run leak again in that build. bernard-engine's runtime_recycle_test
+    // fails on that: it counts live operator-new bytes across recycled runs.
 
     // Raw, non-owning views of the run, kept OUT of Core so that the
     // accessors need no Core dereference: a reader on another thread sees at

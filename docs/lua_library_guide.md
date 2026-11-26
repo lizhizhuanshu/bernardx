@@ -224,6 +224,33 @@ rt->PushResume(handle, {
 });
 ```
 
+### 4.4 yield 时，C++ 帧会怎样
+
+本库的 Lua 默认按 C++ 编译（`BERNARDX_LUA_AS_CXX`，默认 ON）：`lua_yield` 和
+`luaL_error` 都是 C++ 异常。`rt->Yield(L)` 抛出后，从这个 C 函数到
+`lua_resume` 之间的 C++ 帧正常展开，**析构函数都会跑**——函数里的 `rt`、
+字符串、`std::function`、任何 RAII 对象都在 yield 的那一刻正常销毁。报错
+（`luaL_error`）同理。所以写绑定不需要为 yield 做任何特殊处理。
+
+代价是这三件事不能做：
+
+1. **不要用 `try/catch` 包住能到达 yield 的调用**。`catch (...)` 会把 yield
+   这个异常吞掉，协程永远等不到恢复。try/catch 只包不会 yield 的代码。
+2. **yield 路径上不要有 `noexcept` 函数**（lambda 上的也算）。异常穿过
+   `noexcept` 帧，进程直接 `std::terminate`。
+3. **析构会惹事的对象不要跨在 yield 上**：没兑现的 `async_simple::Promise`
+   （析构会抛，要先 `std::move` 进异步链——见 `builtin_await`）、还 joinable
+   的 `std::thread`（析构即终止）、会还原 Lua 栈的守护对象（Lua 正指着栈顶
+   上的值当返回值）。
+
+续体要活过 yield，自己按值持有 `rt`（上面模板里的 `[rt, handle]`）：绑定里的
+那份在 yield 时已经析构了。
+
+把选项关掉（`-DBERNARDX_LUA_AS_CXX=OFF`）就把 Lua 编回 C99，yield 退回
+longjmp——中间的 C++ 帧被直接抛弃，一个析构都不跑，yield 时刻活着的堆局部
+每次调用滞留一份。`tests/lua_unwind_test.cc` 在默认构建下守着上面这整段
+保证，Lua 被编回 C 就红。
+
 ---
 
 ## 5. 参数解析约定

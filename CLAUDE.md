@@ -28,6 +28,12 @@ cmake -B build
 cmake --build build
 ```
 
+Lua 默认按 C++ 编译（选项 `BERNARDX_LUA_AS_CXX`，ON）：`lua_yield` 和
+`luaL_error` 变成 C++ 异常，yield 时中间的 C++ 帧正常展开、析构都跑，绑定里
+不需要为 yield 做特殊处理。公开 API 保持 C 链接（`cmake/lua_as_cxx.h`）。
+要守的三条规则见 [Lua Library 开发规范 §4.4](docs/lua_library_guide.md)。
+`-DBERNARDX_LUA_AS_CXX=OFF` 把 Lua 编回 C99（longjmp，yield 弃帧）。
+
 ## 运行测试
 
 ```bash

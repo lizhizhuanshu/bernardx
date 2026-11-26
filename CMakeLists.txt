@@ -47,7 +47,47 @@ file(GLOB LUA_SOURCES ${LUA_DIR}/*.c)
 list(FILTER LUA_SOURCES EXCLUDE REGEX ".*ltests\\.c|.*onelua\\.c")
 add_library(lua STATIC ${LUA_SOURCES})
 target_include_directories(lua PUBLIC ${LUA_DIR})
-set_property(TARGET lua PROPERTY C_STANDARD 99)
+option(BERNARDX_LUA_AS_CXX
+    "Compile Lua as C++: a yield or a Lua error then unwinds the C++ frames in
+    between and runs their destructors (see cmake/lua_as_cxx.h). OFF builds
+    Lua as C99, where lua_yield / lua_error leave by longjmp and abandon
+    every C++ frame up to lua_resume without running a single destructor."
+    ON)
+if(BERNARDX_LUA_AS_CXX)
+    # ldo.c: "By default, Lua handles errors with exceptions when compiling as
+    # C++ code" — and lua_yieldk raises LUA_YIELD through that same throw. The
+    # unwind destroys whatever the crossed frames own, so a binding can no
+    # longer strand its locals at a yield or at a luaL_error.
+    #
+    # luaconf.h gates its internal macros on LUA_CORE / LUA_LIB, and each Lua
+    # file defines one of them on its own first lines — after the forced
+    # header below has already run. Repeat the file's own define up front, read
+    # from the file rather than from a hand-kept list, so a Lua upgrade cannot
+    # drift. A file that defines neither gets neither, exactly as before.
+    foreach(src IN LISTS LUA_SOURCES)
+        file(STRINGS "${src}" lua_head LIMIT_COUNT 20)
+        set(lua_def "")
+        foreach(line IN LISTS lua_head)
+            if(line MATCHES "^#[ \t]*define[ \t]+LUA_CORE([ \t]|$)")
+                set(lua_def LUA_CORE)
+            elseif(line MATCHES "^#[ \t]*define[ \t]+LUA_LIB([ \t]|$)")
+                set(lua_def LUA_LIB)
+            endif()
+        endforeach()
+        set(lua_props LANGUAGE CXX)
+        if(lua_def)
+            # Defined as empty, exactly like the file defines it: a plain -D
+            # would make it `1`, and GCC warns when the file's own #define
+            # then redefines it.
+            list(APPEND lua_props COMPILE_DEFINITIONS "${lua_def}=")
+        endif()
+        set_source_files_properties("${src}" PROPERTIES ${lua_props})
+    endforeach()
+    target_compile_options(lua PRIVATE -fexceptions
+        -include "${CMAKE_CURRENT_SOURCE_DIR}/cmake/lua_as_cxx.h")
+else()
+    set_property(TARGET lua PROPERTY C_STANDARD 99)
+endif()
 if(UNIX)
     target_link_libraries(lua PRIVATE dl m)
 endif()
@@ -160,7 +200,8 @@ if(BERNARDX_BUILD_TESTS)
     file(GLOB TEST_SOURCES tests/*.cc)
     add_executable(bernardx_test ${TEST_SOURCES})
     target_compile_definitions(bernardx_test PRIVATE
-        BERNARDX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+        BERNARDX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
+        BERNARDX_LUA_AS_CXX=$<BOOL:${BERNARDX_LUA_AS_CXX}>)
     target_link_libraries(bernardx_test PRIVATE bernardx_lib GTest::gtest_main)
     target_include_directories(bernardx_test PRIVATE ${CMAKE_SOURCE_DIR}/src/lua)
     target_include_directories(bernardx_test SYSTEM PRIVATE ${CINATRA_DIR}/include)
