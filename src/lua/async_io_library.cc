@@ -34,16 +34,29 @@ extern "C" {
   using AsyncStream = asio::posix::stream_descriptor;
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 // --- State management ---
+
+void AsyncIOState::Track(std::weak_ptr<void> alive, std::function<void()> abandon) {
+    std::lock_guard<std::mutex> lock(tracked_mtx);
+    // Drop what has already been collected: the registry is scanned at every
+    // open/exec, and a long run may create many handles.
+    tracked.erase(std::remove_if(tracked.begin(), tracked.end(),
+                                 [](const Tracked& t) { return t.alive.expired(); }),
+                  tracked.end());
+    tracked.push_back(AsyncIOState::Tracked{std::move(alive), std::move(abandon)});
+}
 
 namespace {
 
@@ -144,7 +157,11 @@ struct ProcessHandle {
 #ifdef _WIN32
   HANDLE proc = nullptr;  // process handle from CreateProcess
 #else
-  pid_t pid = -1;
+  // Atomic: p:close() polls it on the io thread while the Lua thread may be
+  // abandoning the very same child (library Close / __gc). Each side takes
+  // the pid out with an exchange before acting on it, so the two never both
+  // wait on — or kill — the same pid.
+  std::atomic<pid_t> pid{-1};
 #endif
   std::optional<AsyncStream> stdin_sd;
   std::optional<AsyncStream> stdout_sd;
@@ -178,6 +195,97 @@ static std::shared_ptr<ProcessHandle> process_check(lua_State* L, int idx) {
     if (!h) luaL_error(L, "expected async process handle");
     return h;
 }
+
+// --- Abandoning a handle ----------------------------------------------------
+//
+// One routine per handle type, shared by __gc and AsyncIOLibrary::Close():
+// whatever the script no longer waits for is released now — the stream (its
+// pending operations complete with operation_aborted and their handlers exit
+// on the closed flag) and, for a process, the child itself.
+
+static void file_abandon(FileHandle& h) {
+    if (!h.closed.exchange(true)) {
+        if (h.sd.has_value()) h.sd->close();
+        h.sd.reset();
+    }
+    h.read_buffer.clear();
+}
+
+#ifndef _WIN32
+// Ends a child the script no longer waits for and makes sure it does not come
+// back as a zombie. Signalled as a PROCESS GROUP: async.exec puts the child in
+// a group of its own (see async_exec), because /bin/sh -c forks for the
+// command (dash does), so the command is a grandchild — killing the shell
+// alone left it running as an orphan. SIGTERM, a bounded grace period, then
+// SIGKILL, polling throughout: done when the child is reaped and no member of
+// the group is left. Bounded on purpose — a process stuck in uninterruptible
+// sleep is left alone rather than waited on. Until 2026-12-02 this was SIGTERM
+// to the child plus a single WNOHANG probe, run before the child had any
+// chance to exit: every abandoned async.exec left a zombie behind.
+constexpr auto kReapPollInterval = std::chrono::milliseconds(10);
+constexpr int kReapGracePolls = 10;  // 100 ms per phase
+
+// true once the child is reaped (or is no longer ours to wait for).
+static bool reap_once(pid_t pid) {
+    int status = 0;
+    const pid_t rc = waitpid(pid, &status, WNOHANG);
+    return rc == pid || rc < 0;
+}
+
+static bool group_gone(pid_t pgid) {
+    errno = 0;
+    if (::kill(-pgid, 0) == 0) return false;  // a member is still around (zombies included)
+    return errno == ESRCH;
+}
+
+static bool wait_group_exit(pid_t pid, bool& child_reaped) {
+    for (int i = 0; i < kReapGracePolls; ++i) {
+        if (!child_reaped) child_reaped = reap_once(pid);
+        if (child_reaped && group_gone(pid)) return true;
+        std::this_thread::sleep_for(kReapPollInterval);
+    }
+    return child_reaped && group_gone(pid);
+}
+
+// The group; the bare pid only if there turned out to be no group (setpgid
+// failed on both sides of the fork).
+static void signal_group(pid_t pid, int sig) {
+    if (::kill(-pid, sig) != 0 && errno == ESRCH) ::kill(pid, sig);
+}
+
+static void terminate_and_reap(pid_t pid) {
+    if (pid <= 0) return;
+    bool child_reaped = reap_once(pid);
+    if (child_reaped && group_gone(pid)) return;  // exited already, nothing left behind
+    signal_group(pid, SIGTERM);
+    if (wait_group_exit(pid, child_reaped)) return;
+    signal_group(pid, SIGKILL);
+    wait_group_exit(pid, child_reaped);
+}
+#endif
+
+static void process_abandon(ProcessHandle& h) {
+    if (!h.closed.exchange(true)) {
+        if (h.stdin_sd.has_value()) { h.stdin_sd->close(); h.stdin_sd.reset(); }
+        if (h.stdout_sd.has_value()) { h.stdout_sd->close(); h.stdout_sd.reset(); }
+    }
+    h.read_buffer.clear();
+    // The child is still ours whenever a pid is here: the script may have
+    // called p:close() and been interrupted while waiting for the exit.
+#ifdef _WIN32
+    if (h.proc) {
+        TerminateProcess(h.proc, 1);
+        CloseHandle(h.proc);
+        h.proc = nullptr;
+    }
+#else
+    terminate_and_reap(h.pid.exchange(-1));
+#endif
+}
+
+// p:close(): how long to wait between exit polls. The io thread must never
+// sit in a blocking wait — see process_close.
+constexpr auto kClosePollInterval = std::chrono::milliseconds(20);
 
 enum ReadMode { READ_ALL, READ_LINE, READ_BYTES };
 
@@ -258,10 +366,7 @@ static int file_gc(lua_State* L) {
         luaL_testudata(L, 1, kFileMetatable));
     if (slot && *slot) {
         auto& h = *slot;
-        if (!h->closed.exchange(true)) {
-            if (h->sd.has_value()) h->sd->close();
-            h->sd.reset();
-        }
+        file_abandon(*h);
         slot->~shared_ptr<FileHandle>();
     }
     return 0;
@@ -417,23 +522,7 @@ static int process_gc(lua_State* L) {
         luaL_testudata(L, 1, kProcessMetatable));
     if (slot && *slot) {
         auto& h = *slot;
-        if (!h->closed.exchange(true)) {
-            if (h->stdin_sd.has_value()) { h->stdin_sd->close(); h->stdin_sd.reset(); }
-            if (h->stdout_sd.has_value()) { h->stdout_sd->close(); h->stdout_sd.reset(); }
-#ifdef _WIN32
-            if (h->proc) {
-                TerminateProcess(h->proc, 1);
-                CloseHandle(h->proc);
-                h->proc = nullptr;
-            }
-#else
-            if (h->pid > 0) {
-                kill(h->pid, SIGTERM);
-                waitpid(h->pid, nullptr, WNOHANG);
-                h->pid = -1;
-            }
-#endif
-        }
+        process_abandon(*h);
         slot->~shared_ptr<ProcessHandle>();
     }
     return 0;
@@ -593,12 +682,12 @@ static int process_kill(lua_State* L) {
         lua_pushstring(L, "process is closed");
         return 2;
     }
-    if (handle->pid <= 0) {
+    if (handle->pid.load() <= 0) {
         lua_pushboolean(L, false);
         lua_pushstring(L, "no process to kill");
         return 2;
     }
-    if (::kill(handle->pid, sig) < 0) {
+    if (::kill(handle->pid.load(), sig) < 0) {
         lua_pushboolean(L, false);
         lua_pushfstring(L, "kill failed: %s", os_last_error().c_str());
         return 2;
@@ -618,6 +707,75 @@ static int process_shutdown(lua_State* L) {
     return 1;
 }
 
+// One non-blocking look at the child: 0 = still running, 1 = exited (exit code
+// in *code), -1 = failed (message in *err).
+static int poll_exit(ProcessHandle& h, int64_t* code, std::string* err) {
+#ifdef _WIN32
+    HANDLE proc = h.proc;
+    if (!proc) return 0;
+    DWORD w = WaitForSingleObject(proc, 0);
+    if (w == WAIT_TIMEOUT) return 0;
+    h.proc = nullptr;
+    DWORD dw = 0;
+    if (w == WAIT_OBJECT_0 && GetExitCodeProcess(proc, &dw)) {
+        *code = static_cast<int64_t>(static_cast<int32_t>(dw));
+    } else {
+        *code = -1;
+        *err = "exit code unavailable: " + os_last_error();
+    }
+    CloseHandle(proc);
+#else
+    pid_t pid = h.pid.load();
+    if (pid <= 0) {  // taken over by process_abandon (the run ended): no exit code
+        *err = "waitpid failed: " + os_last_error(ECHILD);
+        return -1;
+    }
+    int status = 0;
+    pid_t rc = waitpid(pid, &status, WNOHANG);
+    if (rc == 0) return 0;
+    if (rc < 0) {
+        *err = "waitpid failed: " + os_last_error();
+        return -1;
+    }
+    h.pid = -1;
+    *code = WIFEXITED(status) ? WEXITSTATUS(status)
+            : WIFSIGNALED(status) ? -WTERMSIG(status) : -1;
+#endif
+    return 1;
+}
+
+// Waits for the child to exit and resumes the yielded p:close() with the exit
+// code, polling waitpid(WNOHANG) / WaitForSingleObject(0) on a timer. The io
+// thread must never sit in a blocking wait: a run interrupted while p:close()
+// was waiting on a long-lived child would otherwise park that thread — with
+// every other I/O on the io_context — until the child exits, and the engine's
+// teardown joins the thread (Release blocked for the child's remaining
+// lifetime). Abandoning the handle (library Close / __gc) takes the pid away,
+// and the next poll reports the failure to a runtime that is shutting down.
+static void wait_exit_and_resume(std::shared_ptr<ProcessHandle> h,
+                                 LuaRuntime::Ptr rt, AsyncHandle yield_handle) {
+    auto timer = std::make_shared<asio::steady_timer>(h->state->ioc.get());
+    auto step = std::make_shared<std::function<void()>>();
+    *step = [h, rt, yield_handle, timer, step]() mutable {
+        int64_t exit_code = -1;
+        std::string err;
+        const int rc = poll_exit(*h, &exit_code, &err);
+        if (rc == 0) {
+            timer->expires_after(kClosePollInterval);
+            timer->async_wait([step](asio::error_code ec) mutable {
+                if (!ec) (*step)();
+            });
+            return;
+        }
+        if (rc < 0) {
+            rt->PushResume(yield_handle, {LuaValue{exit_code}, LuaValue{std::move(err)}});
+        } else {
+            rt->PushResume(yield_handle, {LuaValue{exit_code}});
+        }
+    };
+    asio::post(h->state->ioc.get(), [step]() mutable { (*step)(); });
+}
+
 static int process_close(lua_State* L) {
     auto handle = process_check(L, 1);
     if (handle->closed.exchange(true)) {
@@ -632,7 +790,7 @@ static int process_close(lua_State* L) {
 #ifdef _WIN32
     if (!handle->proc) {
 #else
-    if (handle->pid <= 0) {
+    if (handle->pid.load() <= 0) {
 #endif
         lua_pushinteger(L, 0);
         return 1;
@@ -640,51 +798,7 @@ static int process_close(lua_State* L) {
 
     auto rt = LuaRuntime::FromLuaState(L);
     auto yield_handle = rt->PreYield(L);
-    auto shared_h = process_get(L, 1);
-
-    asio::post(shared_h->state->ioc.get(),
-        [rt, yield_handle, shared_h]() mutable {
-#ifdef _WIN32
-            // Blocking wait mirrors the POSIX waitpid-on-ioc behaviour. The
-            // process exits (or was already killed); reap its exit code.
-            HANDLE proc = shared_h->proc;
-            shared_h->proc = nullptr;
-            if (!proc) {
-                rt->PushResume(yield_handle, {LuaValue{(int64_t)0}});
-                return;
-            }
-            WaitForSingleObject(proc, INFINITE);
-            DWORD code = 0;
-            int64_t exit_code = -1;
-            if (GetExitCodeProcess(proc, &code)) {
-                exit_code = static_cast<int64_t>(static_cast<int32_t>(code));
-            }
-            CloseHandle(proc);
-            rt->PushResume(yield_handle, {LuaValue{exit_code}});
-#else
-            pid_t pid = shared_h->pid;
-            shared_h->pid = -1;
-
-            int status = 0;
-            int rc = waitpid(pid, &status, 0);
-
-            if (rc < 0) {
-                rt->PushResume(yield_handle, {
-                    LuaValue{(int64_t)-1},
-                    LuaValue{std::string("waitpid failed: ") + os_last_error()}
-                });
-                return;
-            }
-
-            int exit_code = -1;
-            if (WIFEXITED(status))
-                exit_code = WEXITSTATUS(status);
-            else if (WIFSIGNALED(status))
-                exit_code = -WTERMSIG(status);
-            rt->PushResume(yield_handle, {LuaValue{(int64_t)exit_code}});
-#endif
-        });
-
+    wait_exit_and_resume(process_get(L, 1), rt, yield_handle);
     return rt->Yield(L);
 }
 
@@ -733,6 +847,9 @@ static int async_open(lua_State* L) {
     handle->state = state;
     handle->path = path;
     handle->sd.emplace(state->ioc.get(), h);
+    state->Track(handle, [weak = std::weak_ptr<FileHandle>(handle)] {
+        if (auto h = weak.lock()) file_abandon(*h);
+    });
     new (slot) std::shared_ptr<FileHandle>(std::move(handle));
     luaL_setmetatable(L, kFileMetatable);
     return 1;
@@ -758,6 +875,9 @@ static int async_open(lua_State* L) {
     handle->state = state;
     handle->path = path;
     handle->sd.emplace(state->ioc.get(), fd);
+    state->Track(handle, [weak = std::weak_ptr<FileHandle>(handle)] {
+        if (auto h = weak.lock()) file_abandon(*h);
+    });
     new (slot) std::shared_ptr<FileHandle>(std::move(handle));
     luaL_setmetatable(L, kFileMetatable);
     return 1;
@@ -826,6 +946,9 @@ static int async_exec(lua_State* L) {
     handle->cmd = cmd;
     handle->stdin_sd.emplace(state->ioc.get(), stdin_pipe.parent);
     handle->stdout_sd.emplace(state->ioc.get(), stdout_pipe.parent);
+    state->Track(handle, [weak = std::weak_ptr<ProcessHandle>(handle)] {
+        if (auto h = weak.lock()) process_abandon(*h);
+    });
     new (slot) std::shared_ptr<ProcessHandle>(std::move(handle));
     luaL_setmetatable(L, kProcessMetatable);
     return 1;
@@ -855,6 +978,12 @@ static int async_exec(lua_State* L) {
     }
 
     if (pid == 0) {
+        // A process group of its own (same session): abandoning the handle
+        // later signals the whole group. /bin/sh -c forks for the command, so
+        // the command is a grandchild — killing the shell alone left it
+        // running as an orphan. Done on both sides of the fork; whichever runs
+        // first wins and the other fails harmlessly (EACCES after exec).
+        setpgid(0, 0);
         close(stdin_pipe[1]);
         close(stdout_pipe[0]);
         dup2(stdin_pipe[0], STDIN_FILENO);
@@ -865,6 +994,7 @@ static int async_exec(lua_State* L) {
         execl("/bin/sh", "sh", "-c", cmd, nullptr);
         _exit(127);
     }
+    setpgid(pid, pid);  // see the child's setpgid(0, 0)
 
     close(stdin_pipe[0]);
     close(stdout_pipe[1]);
@@ -877,6 +1007,9 @@ static int async_exec(lua_State* L) {
     handle->cmd = cmd;
     handle->stdin_sd.emplace(state->ioc.get(), stdin_pipe[1]);
     handle->stdout_sd.emplace(state->ioc.get(), stdout_pipe[0]);
+    state->Track(handle, [weak = std::weak_ptr<ProcessHandle>(handle)] {
+        if (auto h = weak.lock()) process_abandon(*h);
+    });
     new (slot) std::shared_ptr<ProcessHandle>(std::move(handle));
     luaL_setmetatable(L, kProcessMetatable);
     return 1;
@@ -931,5 +1064,18 @@ void AsyncIOLibrary::Close(lua_State* L) {
     if (!L) return;
     auto state = g_async_state.Get(L);
     if (!state || state->shutting_down.exchange(true)) return;
-    // io_context lifecycle is managed externally — just set the flag
+    // The run is over: abandon every handle still alive right now — the same
+    // cleanup as its __gc, but while the io_context still runs, so cancelled
+    // operations complete and a running child is terminated and reaped instead
+    // of outliving the run (as a zombie). Handles the script closed itself are
+    // already released; their abandon is a no-op. The io_context itself is
+    // managed externally.
+    std::vector<AsyncIOState::Tracked> live;
+    {
+        std::lock_guard<std::mutex> lock(state->tracked_mtx);
+        live.swap(state->tracked);
+    }
+    for (auto& t : live) {
+        if (!t.alive.expired()) t.abandon();
+    }
 }
