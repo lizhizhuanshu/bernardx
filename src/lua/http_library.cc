@@ -21,16 +21,70 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <utility>
+#include <vector>
+
+// --- In-flight registry (see HttpLibraryState) ---
+
+void HttpLibraryState::Track(const std::shared_ptr<cinatra::coro_http_client>& client) {
+    std::lock_guard<std::mutex> lock(in_flight_mtx_);
+    auto& slot = in_flight_[client.get()];
+    slot.first = client;
+    ++slot.second;
+}
+
+void HttpLibraryState::Untrack(const cinatra::coro_http_client* client) {
+    std::lock_guard<std::mutex> lock(in_flight_mtx_);
+    auto it = in_flight_.find(client);
+    if (it == in_flight_.end()) return;
+    if (--it->second.second == 0) in_flight_.erase(it);
+}
+
+void HttpLibraryState::AbortInFlight() {
+    std::vector<std::shared_ptr<cinatra::coro_http_client>> live;
+    {
+        std::lock_guard<std::mutex> lock(in_flight_mtx_);
+        live.reserve(in_flight_.size());
+        for (auto& [_, slot] : in_flight_) {
+            if (auto strong = slot.first.lock()) live.push_back(std::move(strong));
+        }
+    }
+    for (auto& client : live) client->close();
+}
 
 // --- Helpers ---
 
 namespace {
 
 LibraryState<HttpLibraryState> g_http_state{"http__state"};
+
+// RAII: a flow declares one of these right after creating its client and the
+// registry knows about the client for exactly the flow's lifetime. close()
+// cancels the client's pending I/O; the flow resumes with an error on a later
+// io iteration, finishes, and the frame (with its socket) goes away. The frame
+// keeps its own shared_ptr, so an abort never races the client's destruction.
+class InFlightClient {
+public:
+    InFlightClient(std::shared_ptr<HttpLibraryState> state,
+                   std::shared_ptr<cinatra::coro_http_client> client)
+        : state_(std::move(state)), client_(std::move(client)) {
+        if (state_) state_->Track(client_);
+    }
+    InFlightClient(const InFlightClient&) = delete;
+    InFlightClient& operator=(const InFlightClient&) = delete;
+    ~InFlightClient() {
+        if (state_) state_->Untrack(client_.get());
+    }
+
+private:
+    std::shared_ptr<HttpLibraryState> state_;
+    std::shared_ptr<cinatra::coro_http_client> client_;
+};
 
 static std::unordered_map<std::string, std::string> parse_headers(lua_State* L, int idx) {
     std::unordered_map<std::string, std::string> headers;
@@ -254,6 +308,7 @@ static async_simple::coro::Lazy<void> HttpRequestFlow(
     std::shared_ptr<HttpLibraryState> state, LuaRuntime::Ptr rt, AsyncHandle handle,
     F make_lazy) {
     auto client = std::make_shared<cinatra::coro_http_client>(state->exec);
+    InFlightClient in_flight(state, client);  // Close() can abort this request
 
     auto result = co_await make_lazy(*client).coAwaitTry();
     if (result.hasError()) {
@@ -461,6 +516,7 @@ static async_simple::coro::Lazy<void> HttpDownloadFlow(
     constexpr int kMaxRedirects = 5;
     for (int hop = 0;; ++hop) {
         auto client = std::make_shared<cinatra::coro_http_client>(state->exec);
+        InFlightClient in_flight(state, client);  // Close() can abort this hop
         client->set_req_timeout(timeout);
         apply_proxy(*client, proxy);
         for (auto& [k, v] : headers) {
@@ -818,12 +874,19 @@ static int ws_index(lua_State* L) {
 
 // --- ws flows ---
 
+// Callbacks are for a live run: once the library is closing — the run is over
+// and Close() has aborted the connection — a flow reports nothing back into Lua.
+static bool WsDispatchAllowed(const WsConn& conn) {
+    return conn.state && !conn.state->shutting_down.load();
+}
+
 // Background read pump. Dispatches onmessage/onclose/onerror until the
 // connection drops or Lua closes it. The frame holds `conn`, which keeps the
 // client alive for exactly as long as a read is pending.
 static async_simple::coro::Lazy<void> WsReadLoop(std::shared_ptr<WsConn> conn) {
     auto* exec = conn->state->exec;
     auto& rt = conn->rt;
+    InFlightClient in_flight(conn->state, conn->client);  // Close() can abort the pending read
     spdlog::debug("http.ws read loop started: url={}", conn->url);
     while (!conn->closed.load()) {
         auto result = co_await conn->client->read_websocket().coAwaitTry();
@@ -849,10 +912,12 @@ static async_simple::coro::Lazy<void> WsReadLoop(std::shared_ptr<WsConn> conn) {
             }
             spdlog::warn("http.ws read loop ended: url={} reason={} eof={} status={}",
                          conn->url, err_msg, resp.eof, resp.status);
-            if (conn->on_error_ref != LUA_NOREF) {
-                rt->CallLuaFunction(conn->on_error_ref, {std::move(err_msg)});
-            } else if (conn->on_close_ref != LUA_NOREF) {
-                rt->CallLuaFunction(conn->on_close_ref, {});
+            if (WsDispatchAllowed(*conn)) {
+                if (conn->on_error_ref != LUA_NOREF) {
+                    rt->CallLuaFunction(conn->on_error_ref, {std::move(err_msg)});
+                } else if (conn->on_close_ref != LUA_NOREF) {
+                    rt->CallLuaFunction(conn->on_close_ref, {});
+                }
             }
             break;
         }
@@ -862,7 +927,7 @@ static async_simple::coro::Lazy<void> WsReadLoop(std::shared_ptr<WsConn> conn) {
         spdlog::debug("http.ws recv: url={} bytes={} body={:.64}{}", conn->url,
                       resp.resp_body.size(), resp.resp_body,
                       conn->on_message_ref == LUA_NOREF ? " (no onmessage handler, dropped)" : "");
-        if (conn->on_message_ref != LUA_NOREF) {
+        if (conn->on_message_ref != LUA_NOREF && WsDispatchAllowed(*conn)) {
             rt->CallLuaFunction(conn->on_message_ref, {std::string(resp.resp_body)});
         }
     }
@@ -874,6 +939,7 @@ static async_simple::coro::Lazy<void> WsConnectFlow(std::shared_ptr<WsConn> conn
     auto* exec = conn->state->exec;
     auto client = std::make_shared<cinatra::coro_http_client>(exec);
     conn->client = client;
+    InFlightClient in_flight(conn->state, client);  // Close() can abort the handshake
     apply_proxy(*client, conn->proxy);
     spdlog::debug("http.ws connect: url={} proxy={} connect_timeout={}ms idle_timeout={}ms",
                   conn->url, conn->proxy.host, conn->connect_timeout.count(),
@@ -910,7 +976,7 @@ static async_simple::coro::Lazy<void> WsConnectFlow(std::shared_ptr<WsConn> conn
             msg = std::string(result.value().net_err.message());
         }
         spdlog::warn("http.ws connect failed: url={} err={}", conn->url, msg);
-        if (conn->on_error_ref != LUA_NOREF) {
+        if (conn->on_error_ref != LUA_NOREF && WsDispatchAllowed(*conn)) {
             rt->CallLuaFunction(conn->on_error_ref, {msg});
         }
         WsResume(rt, handle, false, std::move(msg));
@@ -945,6 +1011,7 @@ static async_simple::coro::Lazy<void> WsSendFlow(std::shared_ptr<WsConn> conn, L
     }
     // The frame holds a client reference for the duration of the write.
     auto client = conn->client;
+    InFlightClient in_flight(conn->state, client);  // Close() can abort the write
     auto result = co_await client->write_websocket(msg, op).coAwaitTry();
     bool ok = !result.hasError() && !result.value().net_err;
     if (!ok) {
@@ -961,6 +1028,7 @@ static async_simple::coro::Lazy<void> WsCloseFlow(std::shared_ptr<WsConn> conn, 
     if (conn->client) {
         // The frame holds `conn`, keeping the client alive for the write.
         spdlog::debug("http.ws close: url={}", conn->url);
+        InFlightClient in_flight(conn->state, conn->client);  // Close() can abort the write
         auto result = co_await conn->client->write_websocket_close("bye").coAwaitTry();
         if (result.hasError() || result.value().net_err) {
             spdlog::warn("http.ws close frame write failed: url={} err={}", conn->url,
@@ -1089,4 +1157,10 @@ void HttpLibrary::Close(lua_State* L) {
     if (!L) return;
     auto state = g_http_state.Get(L);
     if (!state || state->shutting_down.exchange(true)) return;
+    // The run is over: whatever is still in flight (a request interrupted
+    // mid-body, a download cut short, a websocket left open) would otherwise
+    // park on the io_context for good once the engine stops it — and its
+    // frame owns the socket. Abort it here; the engine then drains the
+    // io_context so the aborted flows unwind (see HttpLibraryState).
+    state->AbortInFlight();
 }
