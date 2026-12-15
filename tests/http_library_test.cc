@@ -310,6 +310,183 @@ static std::string FillScript(std::string script, uint16_t port, const std::stri
     return script;
 }
 
+// --- http.request multipart (files= / data=) ---
+
+static std::string WriteTempFile(const std::string& path, const std::string& bytes) {
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return path;
+}
+
+// The boundary of an echoed multipart body (its first line is "--<b>\r\n").
+static std::string BoundaryOf(const std::string& body) {
+    const size_t eol = body.find("\r\n");
+    return eol == std::string::npos ? std::string() : body.substr(2, eol - 2);
+}
+
+static std::string Part(const std::string& sep, const std::string& head,
+                        const std::string& content) {
+    return sep + head + "\r\n\r\n" + content + "\r\n";
+}
+
+// The legacy worker's upload shape: every file is a part named "files" with
+// its basename and a Content-Type by extension, `data` holds the text parts,
+// and the bytes round-trip exactly (binary with embedded NULs). method is not
+// consulted — a multipart request is a POST. The boundary is random, so the
+// echoed body supplies it; the two text parts may arrive in either order.
+TEST_F(HttpLibraryTest, RequestMultipartBuildsLegacyWireFormat) {
+    EchoServer server(ioc);
+    server.start();
+
+    const std::string dir = DownloadTempDir("multipart");
+    const std::string png = std::string("\x89PNG\r\n\x1a\n\0\1\255", 11) + std::string(5000, 'p');
+    const std::string jpg = std::string("\xFF\xD8\xFF\0j", 6) + std::string(300, 'j');
+    const std::string p1 = WriteTempFile(dir + "/shot.png", png);
+    const std::string p2 = WriteTempFile(dir + "/sub/clip.jpeg", jpg);
+
+    std::string script = FillScript(R"LUA(
+        local http = require("http")
+        local status, body, err = http.request({
+            url = "http://127.0.0.1:__PORT__/upload",
+            method = "GET",
+            files = { "__P1__", "__P2__" },
+            data = { token = "a b&c", note = "line1\nline2" },
+            headers = { ["X-Test"] = "mp" },
+            timeout = 5000,
+        })
+        assert(err == nil, "unexpected error: " .. tostring(err))
+        assert(status == 200, "status " .. tostring(status))
+        return body
+    )LUA", server.port(), "");
+    script.replace(script.find("__P1__"), 6, p1);
+    script.replace(script.find("__P2__"), 6, p2);
+
+    auto r = AWAIT(rt->RunScript(script));
+    ASSERT_EQ(r.status, LUA_OK) << r.error;
+    ASSERT_EQ(r.values.size(), 1u);
+    const auto* body = std::get_if<std::string>(&r.values[0]);
+    ASSERT_NE(body, nullptr);
+
+    const std::string boundary = BoundaryOf(*body);
+    EXPECT_GE(boundary.size(), 16u) << "boundary: " << boundary;
+    const std::string sep = "--" + boundary + "\r\n";
+    const std::string files =
+        Part(sep, "Content-Disposition: form-data; name=\"files\"; filename=\"shot.png\"\r\n"
+                  "Content-Type: image/png",
+             png) +
+        Part(sep, "Content-Disposition: form-data; name=\"files\"; filename=\"clip.jpeg\"\r\n"
+                  "Content-Type: image/jpeg",
+             jpg);
+    const std::string token = Part(sep, "Content-Disposition: form-data; name=\"token\"", "a b&c");
+    const std::string note = Part(sep, "Content-Disposition: form-data; name=\"note\"", "line1\nline2");
+    const std::string close = "--" + boundary + "--\r\n";
+    EXPECT_TRUE(*body == files + token + note + close ||
+                *body == files + note + token + close)
+        << "multipart body mismatch:\n" << body->substr(0, 400);
+
+    std::filesystem::remove_all(dir);
+}
+
+// A `files` table with data only is still a multipart POST (legacy parity).
+TEST_F(HttpLibraryTest, RequestMultipartFieldsOnly) {
+    EchoServer server(ioc);
+    server.start();
+
+    auto r = AWAIT(rt->RunScript(FillScript(R"LUA(
+        local http = require("http")
+        local status, body, err = http.request({
+            url = "http://127.0.0.1:__PORT__/form",
+            files = {},
+            data = { k = "v" },
+        })
+        assert(err == nil, "unexpected error: " .. tostring(err))
+        assert(status == 200, "status " .. tostring(status))
+        return body
+    )LUA", server.port(), "")));
+    ASSERT_EQ(r.status, LUA_OK) << r.error;
+    const auto* body = std::get_if<std::string>(&r.values[0]);
+    ASSERT_NE(body, nullptr);
+
+    const std::string sep = "--" + BoundaryOf(*body) + "\r\n";
+    EXPECT_EQ(*body, Part(sep, "Content-Disposition: form-data; name=\"k\"", "v") +
+                          "--" + BoundaryOf(*body) + "--\r\n");
+}
+
+// The request head carries our boundary in Content-Type and a Content-Length
+// matching the body. FileServer answers on the head alone, so only the head
+// is asserted.
+TEST_F(HttpLibraryTest, RequestMultipartSendsContentTypeAndLength) {
+    std::string head;
+    FileServer server(ioc);
+    server.start([&](const std::string& h) {
+        head = h;
+        return CannedResponse(200, "OK", {}, "ok");
+    });
+
+    const std::string dir = DownloadTempDir("multipart_head");
+    const std::string p = WriteTempFile(dir + "/a.png", "abc");
+    std::string script = FillScript(R"LUA(
+        local http = require("http")
+        http.request({ url = "http://127.0.0.1:__PORT__/up", files = { "__FILE__" },
+                       data = { k = "v" } })
+    )LUA", server.port(), "");
+    script.replace(script.find("__FILE__"), 8, p);
+    auto r = AWAIT(rt->RunScript(script));
+    ASSERT_EQ(r.status, LUA_OK) << r.error;
+
+    ASSERT_FALSE(head.empty());
+    EXPECT_TRUE(head.rfind("POST /up HTTP/1.1\r\n", 0) == 0) << head;
+    const size_t ct = head.find("Content-Type: multipart/form-data; boundary=");
+    ASSERT_NE(ct, std::string::npos) << head;
+    const size_t b = ct + strlen("Content-Type: multipart/form-data; boundary=");
+    const std::string boundary = head.substr(b, head.find("\r\n", b) - b);
+    EXPECT_GE(boundary.size(), 16u) << head;
+    const std::string body = Part("--" + boundary + "\r\n",
+                                  "Content-Disposition: form-data; name=\"files\"; filename=\"a.png\"\r\n"
+                                  "Content-Type: image/png",
+                                  "abc") +
+        Part("--" + boundary + "\r\n", "Content-Disposition: form-data; name=\"k\"", "v") +
+        "--" + boundary + "--\r\n";
+    EXPECT_NE(head.find("Content-Length: " + std::to_string(body.size()) + "\r\n"),
+              std::string::npos) << head;
+
+    std::filesystem::remove_all(dir);
+}
+
+// A file that cannot be opened answers (-1, nil, message) without a request —
+// the legacy OkHttp failure shape, not a Lua error.
+TEST_F(HttpLibraryTest, RequestMultipartMissingFileAnswersMinusOne) {
+    auto r = AWAIT(rt->RunScript(R"LUA(
+        local http = require("http")
+        local status, body, err = http.request({
+            url = "http://127.0.0.1:1/x",
+            files = { "/nonexistent/dir/file.png" },
+        })
+        assert(status == -1, "status " .. tostring(status))
+        assert(body == nil, "body")
+        assert(type(err) == "string" and err:find("cannot open file", 1, true),
+               "err " .. tostring(err))
+        -- a number entry takes the legacy lua_tostring road: the path "42"
+        local status2, _, err2 = http.request({
+            url = "http://127.0.0.1:1/x",
+            files = { 42 },
+        })
+        assert(status2 == -1 and err2 == "cannot open file '42'", tostring(err2))
+    )LUA"));
+    EXPECT_EQ(r.status, LUA_OK) << r.error;
+}
+
+// An entry lua_tostring cannot turn into a path is a script bug: raise, do
+// not send garbage (the legacy worker handed the NULL straight to JNI).
+TEST_F(HttpLibraryTest, RequestMultipartRejectsNonStringFileEntry) {
+    auto r = AWAIT(rt->RunScript(R"LUA(
+        local http = require("http")
+        http.request({ url = "http://127.0.0.1:1/x", files = { true } })
+    )LUA"));
+    EXPECT_NE(r.status, LUA_OK);
+}
+
 TEST_F(HttpLibraryTest, DownloadSavesBodyToFile) {
     FileServer server(ioc);
     // Embedded NUL/high bytes + a >4KB tail crossing cinatra's buffers.

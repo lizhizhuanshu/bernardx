@@ -37,6 +37,8 @@ local status, body, err = http.request({
 | content_type | string | 否 | 内容类型（见下表） |
 | timeout | integer | 否 | 请求超时（毫秒），超时后返回 `err`；不传或 `<= 0` 时使用默认 60s |
 | proxy | string | 否 | HTTP 代理服务器，格式 `"http://[user:pass@]host[:port]"`（也可省略 `http://` 前缀）；端口缺省 `8080`；仅支持 HTTP 代理（不支持 socks） |
+| files | table | 否 | 文件路径数组 `{path1, path2, ...}`：出现即改为 **multipart/form-data POST**（见下方 multipart 说明） |
+| data | table | 否 | multipart 的文本字段 `{key = value}`，只在与 `files` 同传时生效 |
 
 **返回值：** `status, body, err`
 
@@ -100,7 +102,22 @@ local s, b, e = http.request({
     url = "http://httpbin.org/get",
     proxy = "http://user:password@127.0.0.1:7890",
 })
+
+-- multipart 上传：两张截图 + 两个文本字段
+local s, b, e = http.request({
+    url = "https://api.example.com/upload",
+    files = {"/sdcard/shot1.png", "/sdcard/shot2.jpg"},
+    data = {task = "1234", note = "done"},
+})
 ```
+
+**multipart 说明（`files` / `data`）：**
+
+- 传了 `files`（空表也算）的请求是 `multipart/form-data` 的 **POST**，`method` / `body` / `content_type` 不参与；`headers` / `timeout` / `proxy` 照常生效
+- `files` 的每一项都是一个名为 `files` 的文件 part，文件名取路径的 basename；part 的 Content-Type 按扩展名给：`.jpg` / `.jpeg` → image/jpeg，`.png` → image/png，`.gif` → image/gif，`.mp4` → video/mp4，其余 application/octet-stream
+- `data` 的每一对是名为 `key` 的文本 part，顺序不保证；key 和 value 须是 string 或 number
+- 文件打不开时直接返回 `-1, nil, "cannot open file '...'"`，不发请求；`files` 里的数字会转成路径字符串（与旧引擎一致），其余非字符串项（boolean / table 等）抛 Lua 错误
+- 请求体在内存里拼好后一次发出（与 `http.request` 同模型），超大文件请评估设备内存
 
 **代理说明：**
 

@@ -22,6 +22,7 @@ extern "C" {
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -362,9 +363,248 @@ static HttpMethod parse_method(const char* s) {
     return HttpMethod::kGet;  // "GET" and any unrecognized value
 }
 
-// http.request({url=, method=, body=, headers=, content_type=}) -> status, body, err
+// --- Multipart (http.request files= / data=) ---
+//
+// The legacy worker's upload shape: every entry of `files` is a file part
+// named "files" (filename = basename), `data` holds the text parts, and the
+// request is a POST whatever `method` says. The body is assembled here and
+// posted as one buffer — cinatra's own multipart helper keys its parts by
+// name, so it cannot express several files under one field name.
+
+struct MultipartRequest {
+    std::string url;
+    std::string boundary;
+    std::vector<std::string> file_paths;  // one "files" part each
+    std::vector<std::pair<std::string, std::string>> fields;  // data = {k = v}
+    std::unordered_map<std::string, std::string> headers;
+    ProxyConfig proxy;
+    std::chrono::milliseconds timeout{0};
+};
+
+// Content-Type of a file part by extension (the legacy worker's table).
+static std::string file_media_type(const std::string& path) {
+    auto ends_with = [&](const char* ext) {
+        const size_t n = std::strlen(ext);
+        if (path.size() < n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            const char c = static_cast<char>(std::tolower(
+                static_cast<unsigned char>(path[path.size() - n + i])));
+            if (c != ext[i]) return false;
+        }
+        return true;
+    };
+    if (ends_with(".jpg") || ends_with(".jpeg")) return "image/jpeg";
+    if (ends_with(".png")) return "image/png";
+    if (ends_with(".gif")) return "image/gif";
+    if (ends_with(".mp4")) return "video/mp4";
+    return "application/octet-stream";
+}
+
+static std::string basename_of(const std::string& path) {
+    const size_t slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// RFC 7578 quoting the way OkHttp does it: CR, LF and the quote never appear
+// raw inside a quoted-string.
+static std::string quote_header_param(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+            case '"': out += "%22"; break;
+            case '\r': out += "%0D"; break;
+            case '\n': out += "%0A"; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
+static std::string random_boundary() {
+    // 64 random bits as hex: unpredictable per request, and never a substring
+    // of any uploaded file in practice.
+    static std::atomic<uint64_t> counter{0};
+    std::random_device rd;
+    std::mt19937_64 gen((static_cast<uint64_t>(rd()) << 32) ^ rd() ^
+                        counter.fetch_add(1));
+    static const char kHex[] = "0123456789abcdef";
+    std::string boundary = "bernardx";
+    for (int i = 0; i < 16; ++i) boundary += kHex[gen() & 0xf];
+    return boundary;
+}
+
+// Assembles the multipart body. Empty return = ok; otherwise the failure text
+// (a file that vanished or changed between the caller's check and the read).
+static std::string build_multipart_body(const MultipartRequest& req, std::string& out) {
+    auto part_head = [&](const std::string& disposition, const char* content_type) {
+        out += "--";
+        out += req.boundary;
+        out += "\r\nContent-Disposition: form-data; ";
+        out += disposition;
+        out += "\r\n";
+        if (content_type) {
+            out += "Content-Type: ";
+            out += content_type;
+            out += "\r\n";
+        }
+        out += "\r\n";
+    };
+    for (const auto& path : req.file_paths) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return "cannot open file '" + path + "'";
+        f.seekg(0, std::ios::end);
+        const std::streamoff size = f.tellg();
+        f.seekg(0, std::ios::beg);
+        if (size < 0) return "cannot size file '" + path + "'";
+        const std::string media_type = file_media_type(path);
+        part_head("name=\"files\"; filename=\"" +
+                      quote_header_param(basename_of(path)) + "\"",
+                  media_type.c_str());
+        const size_t start = out.size();
+        out.resize(start + static_cast<size_t>(size));
+        f.read(out.data() + start, size);
+        if (f.gcount() != size) return "cannot read file '" + path + "'";
+        out += "\r\n";
+    }
+    for (const auto& [key, value] : req.fields) {
+        part_head("name=\"" + quote_header_param(key) + "\"", nullptr);
+        out += value;
+        out += "\r\n";
+    }
+    out += "--";
+    out += req.boundary;
+    out += "--\r\n";
+    return {};
+}
+
+// Runs on the http io thread (HttpRequestFlow): the files are read here, off
+// the Lua thread. A read failure answers with cinatra's local-error shape
+// (status 404 + net_err), the same as its own missing-upload-file case.
+static async_simple::coro::Lazy<cinatra::resp_data> multipart_post(
+    cinatra::coro_http_client& client, MultipartRequest req) {
+    std::string body;
+    const std::string err = build_multipart_body(req, body);
+    if (!err.empty()) {
+        spdlog::error("http multipart: {}", err);
+        co_return cinatra::resp_data{std::make_error_code(std::errc::io_error), 404};
+    }
+    // The boundary is ours, so the Content-Type header is too — cinatra only
+    // sets its own when the caller gave none.
+    client.add_header("Content-Type",
+                      "multipart/form-data; boundary=" + req.boundary);
+    if (req.timeout.count() > 0) {
+        client.set_req_timeout(req.timeout);
+    }
+    apply_proxy(client, req.proxy);
+    for (auto& [k, v] : req.headers) {
+        client.add_header(k, v);
+    }
+    co_return co_await client.async_post(req.url, std::move(body),
+                                         cinatra::req_content_type::none);
+}
+
+// http.request({url=, files={path, ...}, data={k = v, ...},
+//               headers=, timeout=, proxy=}) -> status, body, err
+// multipart/form-data POST. `method`, `body` and `content_type` are not
+// consulted, exactly as in the legacy worker. A file that cannot be opened
+// answers (-1, nil, message) without a request — the legacy OkHttp failure.
+static int http_multipart_request(lua_State* L) {
+    MultipartRequest req;
+    lua_getfield(L, 1, "url");
+    size_t url_len = 0;
+    const char* url_ptr = lua_isstring(L, -1) ? lua_tolstring(L, -1, &url_len) : nullptr;
+    if (!url_ptr) {
+        return luaL_error(L, "http.request requires a string 'url'");
+    }
+    req.url = normalize_url(std::string(url_ptr, url_len));
+    lua_pop(L, 1);
+
+    lua_getfield(L, 1, "files");
+    const size_t file_count = lua_rawlen(L, -1);  // array part, in order
+    req.file_paths.reserve(file_count);
+    for (size_t i = 1; i <= file_count; ++i) {
+        lua_rawgeti(L, -1, static_cast<lua_Integer>(i));
+        size_t len = 0;
+        const char* path = lua_tolstring(L, -1, &len);
+        if (!path) {
+            return luaL_error(L, "http.request files[%d] must be a file path",
+                              static_cast<int>(i));
+        }
+        req.file_paths.emplace_back(path, len);
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, 1, "data");
+    if (lua_istable(L, -1)) {
+        lua_pushnil(L);
+        while (lua_next(L, -2) != 0) {
+            const int key_type = lua_type(L, -2);
+            const int value_type = lua_type(L, -1);
+            if ((key_type == LUA_TSTRING || key_type == LUA_TNUMBER) &&
+                (value_type == LUA_TSTRING || value_type == LUA_TNUMBER)) {
+                // lua_tolstring rewrites a number in place — harmless for the
+                // value, fatal for the key (lua_next would lose its place),
+                // so a numeric key is formatted without touching the stack.
+                std::string key;
+                if (key_type == LUA_TSTRING) {
+                    key = lua_tostring(L, -2);
+                } else if (lua_isinteger(L, -2)) {
+                    key = std::to_string(lua_tointeger(L, -2));
+                } else {
+                    key = std::to_string(lua_tonumber(L, -2));
+                }
+                size_t len = 0;
+                const char* value = lua_tolstring(L, -1, &len);
+                req.fields.emplace_back(std::move(key), std::string(value, len));
+            }
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, 1, "timeout");
+    const int64_t timeout_ms =
+        (lua_type(L, -1) == LUA_TNUMBER) ? lua_tointeger(L, -1) : 0;
+    lua_pop(L, 1);
+    req.timeout = std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0);
+
+    lua_getfield(L, 1, "headers");
+    req.headers = parse_headers(L, lua_absindex(L, -1));
+    lua_pop(L, 1);
+
+    lua_getfield(L, 1, "proxy");
+    if (const char* proxy_str = lua_isstring(L, -1) ? lua_tostring(L, -1) : nullptr) {
+        req.proxy = parse_proxy(L, proxy_str);
+    }
+    lua_pop(L, 1);
+    req.boundary = random_boundary();
+
+    for (const auto& path : req.file_paths) {
+        if (!std::ifstream(path, std::ios::binary)) {
+            lua_pushinteger(L, -1);
+            lua_pushnil(L);
+            lua_pushfstring(L, "cannot open file '%s'", path.c_str());
+            return 3;
+        }
+    }
+
+    return do_request(L, [req = std::move(req)](cinatra::coro_http_client& client) mutable {
+        return multipart_post(client, std::move(req));
+    });
+}
+
+// http.request({url=, method=, body=, headers=, content_type=, timeout=, proxy=})
+// -> status, body, err. A `files` table switches the request to the
+// multipart form (http_multipart_request above).
 static int http_request(lua_State* L) {
     luaL_checktype(L, 1, LUA_TTABLE);
+
+    lua_getfield(L, 1, "files");
+    const bool multipart = lua_istable(L, -1);
+    lua_pop(L, 1);
+    if (multipart) return http_multipart_request(L);
 
     lua_getfield(L, 1, "url");
     size_t url_len = 0;
