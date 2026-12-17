@@ -584,6 +584,39 @@ void LuaRuntime::CloseState() {
     }
 }
 
+void LuaRuntime::RetireShell(LuaRuntime* rt) {
+    // Ordinary path — the last reference was released anywhere but the
+    // runtime's own pool thread (the owner, an injected executor's thread, a
+    // closed shell's straggler): destroy it right there.
+    if (!rt->core_ || !rt->core_->owned_executor_ ||
+        !rt->core_->owned_executor_->currentThreadInExecutor()) {
+        delete rt;
+        return;
+    }
+    // The runtime's own pool thread is releasing the last reference: a task
+    // it is running held it (a detached loader's frame, a resume's LuaRef
+    // arguments). Plain destruction is ruled out twice over. CloseState()
+    // joins the pool before lua_close, and a thread cannot join itself — the
+    // throw leaves a noexcept destructor and terminates the process (about
+    // one bernardx_test run in two). And the shell must outlive this task:
+    // the tasks queued behind it reach it through a raw pointer, and the
+    // first thing each does is read shutting_down_. So keep the owner's
+    // order, split over two threads. The Lua-side shutdown runs here — this
+    // is the Lua thread — and arms the gate every queued task checks. A
+    // joiner thread then stops the pool once this task has returned (queued
+    // stragglers run against the live, gated shell exactly as they do while
+    // the owner joins) and deletes the shell, whose destructor closes the
+    // state and frees Core with the executor gone.
+    rt->Shutdown();
+    // (A failed thread spawn is left fatal: by then the process is out of
+    // threads, and no safe way is left to retire this runtime.)
+    std::thread([rt, executor = std::unique_ptr<async_simple::Executor>(
+                         rt->core_->owned_executor_.release())]() mutable {
+        executor.reset();
+        delete rt;
+    }).detach();
+}
+
 // --- LuaRef ---
 
 struct LuaRefImpl : public LuaRefBase {
@@ -1566,7 +1599,9 @@ LuaRuntime::Builder& LuaRuntime::Builder::InheritFrom(LuaRuntime* parent) {
 }
 
 LuaRuntime::Ptr LuaRuntime::Builder::Create() {
-    auto rt = std::shared_ptr<LuaRuntime>(new LuaRuntime());
+    // The deleter is RetireShell, not plain delete: a last reference released
+    // on the runtime's own pool thread must not destroy it there.
+    auto rt = LuaRuntime::Ptr(new LuaRuntime(), [](LuaRuntime* shell) { RetireShell(shell); });
 
     if (!executor_) {
         rt->core_->owned_executor_ = std::make_unique<async_simple::executors::SimpleExecutor>(1);

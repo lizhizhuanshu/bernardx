@@ -237,6 +237,12 @@ public:
     // state (an externally injected executor must already be stopped).
     void CloseState();
 
+    // The shared_ptr deleter — Builder::Create installs it on every runtime,
+    // so the destructor is only ever reached through here. Plain `delete`,
+    // except when the last reference is released on the runtime's own pool
+    // thread: the destructor must not run there (see the definition).
+    static void RetireShell(LuaRuntime* rt);
+
     // Count hook armed on the main state in SetupBuiltins (inherited by every
     // Lua thread — lstate.c's lua_newthread copies hook and extraspace). When
     // the runtime is interrupted/shutting down it yields the running coroutine

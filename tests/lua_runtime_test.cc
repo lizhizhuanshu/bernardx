@@ -6,6 +6,7 @@
 
 #include <async_simple/coro/Lazy.h>
 #include <async_simple/coro/SyncAwait.h>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <map>
@@ -1313,4 +1314,88 @@ TEST_F(LuaLibraryTest, MultipleLibraries) {
         assert(m.mul(3, 4) == 12)
         assert(t.add(1, 2) == 3)
     )")).status, LUA_OK);
+}
+
+// --- Last reference released on the runtime's own pool thread ---
+
+// Records where the Lua-side teardown ran.
+class ProbeLibrary : public LuaLibrary {
+public:
+    std::string name() const override { return "probe"; }
+    void Open(lua_State* L) override { lua_newtable(L); }
+    void Close(lua_State*) override {
+        close_count.fetch_add(1);
+        close_thread.store(std::this_thread::get_id());
+    }
+    std::atomic<int> close_count{0};
+    std::atomic<std::thread::id> close_thread;
+};
+
+// Core is this provider's only owner, so its destruction marks "Core freed".
+class BeaconProvider : public CodeProvider {
+public:
+    explicit BeaconProvider(std::atomic<bool>& freed) : freed_(freed) {}
+    ~BeaconProvider() override { freed_.store(true); }
+    async_simple::coro::Lazy<std::optional<std::string>> LoadModule(const std::string&) override {
+        co_return std::nullopt;
+    }
+    async_simple::coro::Lazy<std::optional<std::string>> LoadFile(const std::string&) override {
+        co_return std::nullopt;
+    }
+private:
+    std::atomic<bool>& freed_;
+};
+
+// A task on the runtime's own pool holds the last shared_ptr and releases it
+// there — a detached loader's frame, a resume's LuaRef arguments. The shell
+// must not be destroyed on that thread (CloseState() joins the pool, and
+// joining the thread it runs on is std::terminate), nor right away: tasks
+// queued behind it reach the shell through a raw pointer and read its gate
+// flag when they run. Deterministic stand-in for the one-run-in-two abort
+// this used to cause in LuaRuntimeBuilderTest / LuaRuntimeTest.ReleaseRefsBatch.
+TEST(LuaRuntimeLifetimeTest, LastReferenceReleasedOnOwnExecutorThreadRetiresCleanly) {
+    std::atomic<bool> core_freed{false};
+    auto probe = std::make_shared<ProbeLibrary>();
+    auto rt = LuaRuntime::Builder()
+                  .WithCodeProvider(std::shared_ptr<CodeProvider>(new BeaconProvider(core_freed)))
+                  .RegisterLibrary(probe)
+                  .Create();  // self-owned executor
+    auto* shell = rt.get();
+    auto* exec = rt->executor();
+
+    std::promise<std::thread::id> ran_on;
+    std::promise<void> go;
+    std::promise<void> straggled;
+    auto ran_on_fut = ran_on.get_future();
+    auto go_fut = go.get_future();
+    auto straggler_fut = straggled.get_future();
+
+    // Park the pool thread, queue the release and a straggler behind it, then
+    // let it run: the order on the single queue is fixed.
+    exec->schedule([&ran_on, &go_fut]() {
+        ran_on.set_value(std::this_thread::get_id());
+        go_fut.get();
+    });
+    const auto pool_thread = ran_on_fut.get();
+    exec->schedule([owned = std::move(rt)]() mutable { owned.reset(); });
+    exec->schedule([shell, &straggled]() {
+        // Through a raw pointer, like every Push* task: with the shutdown
+        // armed by the release above, both are gated no-ops.
+        shell->Interrupt();
+        shell->RunTeardownHooksSync();
+        straggled.set_value();
+    });
+    go.set_value();
+
+    ASSERT_EQ(straggler_fut.wait_for(std::chrono::seconds(5)), std::future_status::ready)
+        << "the task queued behind the release never ran";
+    ASSERT_EQ(probe->close_count.load(), 1) << "the Lua-side teardown ran exactly once";
+    EXPECT_EQ(probe->close_thread.load(), pool_thread) << "and it ran on the Lua thread";
+
+    // The shell is retired — not leaked — once the pool has drained and stopped.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!core_freed.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(core_freed.load()) << "Core was never freed: the shell was not retired";
 }
