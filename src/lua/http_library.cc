@@ -14,6 +14,7 @@ extern "C" {
 #include <async_simple/coro/Lazy.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -87,6 +88,28 @@ private:
     std::shared_ptr<cinatra::coro_http_client> client_;
 };
 
+static std::string to_lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// RFC 9110 field-name: tchar only.
+static bool is_token_char(unsigned char c) {
+    if (c == 0) return false;  // strchr would match the terminator otherwise
+    return std::isalnum(c) != 0 || std::strchr("!#$%&'*+-.^_`|~", c) != nullptr;
+}
+
+// CR or LF (or any other control byte but HTAB) in a header line would let a
+// script splice further header lines — or a second request — into whatever it
+// interpolated there.
+static bool has_control_byte(const char* s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if ((c < 0x20 && c != '\t') || c == 0x7f) return true;
+    }
+    return false;
+}
+
 static std::unordered_map<std::string, std::string> parse_headers(lua_State* L, int idx) {
     std::unordered_map<std::string, std::string> headers;
     if (lua_isnil(L, idx) || !lua_istable(L, idx)) {
@@ -94,15 +117,57 @@ static std::unordered_map<std::string, std::string> parse_headers(lua_State* L, 
     }
     lua_pushnil(L);
     while (lua_next(L, idx) != 0) {
-        if (lua_isstring(L, -2) && lua_isstring(L, -1)) {
-            headers.emplace(lua_tostring(L, -2), lua_tostring(L, -1));
+        // String keys only: lua_tolstring rewrites a number key in place and
+        // lua_next then loses its place in the table. A number value is fair
+        // game (converting it leaves the key untouched), so it still goes.
+        if (lua_type(L, -2) == LUA_TSTRING && lua_isstring(L, -1)) {
+            size_t name_len = 0;
+            size_t value_len = 0;
+            const char* name = lua_tolstring(L, -2, &name_len);
+            const char* value = lua_tolstring(L, -1, &value_len);
+            const std::string name_s(name, name_len);
+            const std::string value_s(value, value_len);
+            const bool name_ok =
+                name_len > 0 &&
+                std::all_of(name_s.begin(), name_s.end(),
+                            [](char c) { return is_token_char(static_cast<unsigned char>(c)); });
+            if (!name_ok || has_control_byte(value, value_len)) {
+                // The key/value stay on the stack: the error unwinds the
+                // coroutine and resets it (same as every luaL_error here).
+                const std::string why =
+                    name_ok ? "control byte in value of '" : "invalid name '";
+                luaL_error(L, "http.request headers: %s%s'", why.c_str(), name_s.c_str());
+                return headers;  // unreachable (luaL_error raises)
+            }
+            headers.emplace(name_s, value_s);
         }
         lua_pop(L, 1);
     }
     return headers;
 }
 
-static cinatra::req_content_type parse_content_type(const char* s) {
+// cinatra keys its header map by exact spelling, and only skips its own
+// default Content-Type when it finds exactly "Content-Type" — a caller's
+// lower-case spelling would go out next to that default, twice on the wire.
+// So that one name is canonicalised on the way in. `drop_content_type` is for
+// the flows that own their Content-Type (multipart: it carries the boundary).
+static void add_headers(cinatra::coro_http_client& client,
+                        const std::unordered_map<std::string, std::string>& headers,
+                        bool drop_content_type = false) {
+    for (const auto& [k, v] : headers) {
+        const bool is_content_type = to_lower(k) == "content-type";
+        if (drop_content_type && is_content_type) continue;
+        client.add_header(is_content_type ? std::string("Content-Type") : k, v);
+    }
+}
+
+// A keyword picks cinatra's fixed type (`raw` stays empty). Anything else
+// that looks like a MIME type — it has a "/" — is sent verbatim instead
+// (`raw`), e.g. "multipart/form-data; boundary=…": such a string used to
+// fall through to "none", and the request went out with no Content-Type.
+// Other strings still mean "no Content-Type", as before.
+static cinatra::req_content_type parse_content_type(lua_State* L, const char* s, std::string& raw) {
+    raw.clear();
     if (!s) return cinatra::req_content_type::none;
     if (strcmp(s, "json") == 0) return cinatra::req_content_type::json;
     if (strcmp(s, "text") == 0) return cinatra::req_content_type::text;
@@ -110,7 +175,59 @@ static cinatra::req_content_type parse_content_type(const char* s) {
     if (strcmp(s, "xml") == 0) return cinatra::req_content_type::xml;
     if (strcmp(s, "form") == 0) return cinatra::req_content_type::form_url_encode;
     if (strcmp(s, "octet") == 0) return cinatra::req_content_type::octet_stream;
+    if (std::strchr(s, '/') != nullptr) {
+        // It becomes a header line: same rule as a header given via `headers`.
+        if (has_control_byte(s, std::strlen(s))) {
+            luaL_error(L, "http.request content_type: control byte in '%s'", s);
+            return cinatra::req_content_type::none;  // unreachable (luaL_error raises)
+        }
+        raw = s;
+    }
     return cinatra::req_content_type::none;
+}
+
+// Response headers handed to Lua: (field name as on the wire, value).
+using ResponseHeaders = std::vector<std::pair<std::string, std::string>>;
+
+// Pushes `headers` as a table keyed by lower-cased field name, for
+// case-insensitive lookup. A name that occurs once is a string; one that
+// repeats (Set-Cookie …) is an array holding every occurrence in wire order.
+//
+// Runs inside PushResumeDirect, i.e. with no protected call around it: a Lua
+// API error here (a rawget on something that is not a table) is a crash, not
+// a Lua error. Hence the absolute indices — the table stays at `tbl` for the
+// whole loop whatever is pushed on top of it.
+static void PushResponseHeaders(lua_State* L, const ResponseHeaders& headers) {
+    std::unordered_map<std::string, size_t> occurrences;
+    std::vector<std::string> names(headers.size());
+    for (size_t i = 0; i < headers.size(); ++i) {
+        names[i] = to_lower(headers[i].first);
+        ++occurrences[names[i]];
+    }
+    lua_createtable(L, 0, static_cast<int>(occurrences.size()));
+    const int tbl = lua_gettop(L);
+    for (size_t i = 0; i < headers.size(); ++i) {
+        const std::string& name = names[i];
+        const std::string& value = headers[i].second;
+        lua_pushlstring(L, name.data(), name.size());              // tbl name
+        if (occurrences[name] == 1) {
+            lua_pushlstring(L, value.data(), value.size());        // tbl name value
+            lua_rawset(L, tbl);                                    // tbl
+            continue;
+        }
+        // A repeated name: tbl[name] is (or becomes) the array of its values.
+        // rawget takes its key off the stack, hence the second copy of the
+        // name; the first stays for the rawset at the end.
+        lua_pushlstring(L, name.data(), name.size());              // tbl name name
+        lua_rawget(L, tbl);                                        // tbl name nil|arr
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);                                         // tbl name
+            lua_createtable(L, static_cast<int>(occurrences[name]), 0);  // tbl name arr
+        }
+        lua_pushlstring(L, value.data(), value.size());            // tbl name arr value
+        lua_rawseti(L, tbl + 2, static_cast<lua_Integer>(lua_rawlen(L, tbl + 2)) + 1);
+        lua_rawset(L, tbl);                                        // tbl
+    }
 }
 
 // --- Proxy ---
@@ -301,9 +418,23 @@ static int http_request(lua_State* L);
 
 // --- Core HTTP request helper ---
 
+// Resumes the request's coroutine with (status, body, err, headers). LuaValue
+// has no table type, so the table is built on the Lua thread; with no
+// response to read (network error) it is simply empty.
+static void ResumeRequest(LuaRuntime::Ptr rt, AsyncHandle handle, std::vector<LuaValue> values,
+                          ResponseHeaders headers) {
+    rt->PushResumeDirect(
+        handle,
+        [values = std::move(values), headers = std::move(headers)](lua_State* co) mutable {
+            LuaRuntime::PushValues(co, values);
+            PushResponseHeaders(co, headers);
+            return static_cast<int>(values.size()) + 1;
+        });
+}
+
 // Runs the request Lazy built by `make_lazy` and resumes the yielded Lua
-// coroutine with (status, body, err). The frame holds `state`, keeping the
-// executor valid for the whole request.
+// coroutine with (status, body, err, headers). The frame holds `state`,
+// keeping the executor valid for the whole request.
 template <typename F>
 static async_simple::coro::Lazy<void> HttpRequestFlow(
     std::shared_ptr<HttpLibraryState> state, LuaRuntime::Ptr rt, AsyncHandle handle,
@@ -313,11 +444,9 @@ static async_simple::coro::Lazy<void> HttpRequestFlow(
 
     auto result = co_await make_lazy(*client).coAwaitTry();
     if (result.hasError()) {
-        rt->PushResume(handle, {
-            LuaValue{(int64_t)0},
-            LuaValue{nullptr},
-            LuaValue{std::string("internal error")}
-        });
+        ResumeRequest(rt, handle, {LuaValue{(int64_t)0}, LuaValue{nullptr},
+                                   LuaValue{std::string("internal error")}},
+                      {});
         co_return;
     }
     auto& resp = result.value();
@@ -326,11 +455,20 @@ static async_simple::coro::Lazy<void> HttpRequestFlow(
     if (resp.net_err) {
         values.emplace_back(nullptr);
         values.emplace_back(std::string(resp.net_err.message()));
-    } else {
-        values.emplace_back(std::string(resp.resp_body));
-        values.emplace_back(nullptr);
+        ResumeRequest(rt, handle, std::move(values), {});
+        co_return;
     }
-    rt->PushResume(handle, std::move(values));
+    values.emplace_back(std::string(resp.resp_body));
+    values.emplace_back(nullptr);
+    // The views point into the client's receive buffer. cinatra copies the
+    // body out of it (or reads it elsewhere), so they are still good right
+    // here, with the client alive and unused — and only here: copy them.
+    ResponseHeaders headers;
+    headers.reserve(resp.resp_headers.size());
+    for (const auto& h : resp.resp_headers) {
+        headers.emplace_back(std::string(h.name), std::string(h.value));
+    }
+    ResumeRequest(rt, handle, std::move(values), std::move(headers));
 }
 
 template <typename F>
@@ -350,17 +488,24 @@ static int do_request(lua_State* L, F&& make_lazy) {
     return rt->Yield(L);
 }
 
-enum class HttpMethod { kGet, kPost, kPut, kDelete };
+enum class HttpMethod { kGet, kHead, kPost, kPut, kDelete, kPatch, kOptions };
 
-// Case-insensitive method parsing; "GET" / nil / empty default to GET.
-static HttpMethod parse_method(const char* s) {
+// Case-insensitive; nil / empty / "GET" → GET. Anything else is a script bug
+// and raises. It used to fall back to a silent GET: method = "HEAD" on a big
+// file downloaded the whole of it, and "PATCH" read instead of writing.
+static HttpMethod parse_method(lua_State* L, const char* s) {
     if (!s || !*s) return HttpMethod::kGet;
     std::string m(s);
     for (auto& c : m) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (m == "GET") return HttpMethod::kGet;
+    if (m == "HEAD") return HttpMethod::kHead;
     if (m == "POST") return HttpMethod::kPost;
     if (m == "PUT") return HttpMethod::kPut;
     if (m == "DELETE") return HttpMethod::kDelete;
-    return HttpMethod::kGet;  // "GET" and any unrecognized value
+    if (m == "PATCH") return HttpMethod::kPatch;
+    if (m == "OPTIONS") return HttpMethod::kOptions;
+    luaL_error(L, "http.request: unsupported method '%s'", s);
+    return HttpMethod::kGet;  // unreachable (luaL_error raises)
 }
 
 // --- Multipart (http.request files= / data=) ---
@@ -489,23 +634,23 @@ static async_simple::coro::Lazy<cinatra::resp_data> multipart_post(
         spdlog::error("http multipart: {}", err);
         co_return cinatra::resp_data{std::make_error_code(std::errc::io_error), 404};
     }
-    // The boundary is ours, so the Content-Type header is too — cinatra only
-    // sets its own when the caller gave none.
-    client.add_header("Content-Type",
-                      "multipart/form-data; boundary=" + req.boundary);
     if (req.timeout.count() > 0) {
         client.set_req_timeout(req.timeout);
     }
     apply_proxy(client, req.proxy);
-    for (auto& [k, v] : req.headers) {
-        client.add_header(k, v);
-    }
+    // The boundary is ours, so the Content-Type header is too: cinatra only
+    // sets its own when the caller gave none, and one from `headers` would
+    // drop the boundary. So a caller's Content-Type — any spelling — is the
+    // one that gives way here, unlike the plain request.
+    add_headers(client, req.headers, /*drop_content_type=*/true);
+    client.add_header("Content-Type",
+                      "multipart/form-data; boundary=" + req.boundary);
     co_return co_await client.async_post(req.url, std::move(body),
                                          cinatra::req_content_type::none);
 }
 
 // http.request({url=, files={path, ...}, data={k = v, ...},
-//               headers=, timeout=, proxy=}) -> status, body, err
+//               headers=, timeout=, proxy=}) -> status, body, err, headers
 // multipart/form-data POST. `method`, `body` and `content_type` are not
 // consulted, exactly as in the legacy worker. A file that cannot be opened
 // answers (-1, nil, message) without a request — the legacy OkHttp failure.
@@ -596,8 +741,9 @@ static int http_multipart_request(lua_State* L) {
 }
 
 // http.request({url=, method=, body=, headers=, content_type=, timeout=, proxy=})
-// -> status, body, err. A `files` table switches the request to the
-// multipart form (http_multipart_request above).
+// -> status, body, err, headers (the response's, lower-cased names). A
+// `files` table switches the request to the multipart form
+// (http_multipart_request above).
 static int http_request(lua_State* L) {
     luaL_checktype(L, 1, LUA_TTABLE);
 
@@ -617,7 +763,7 @@ static int http_request(lua_State* L) {
 
     lua_getfield(L, 1, "method");
     const char* method = lua_isstring(L, -1) ? lua_tostring(L, -1) : nullptr;
-    HttpMethod http_method = parse_method(method);
+    HttpMethod http_method = parse_method(L, method);
     lua_pop(L, 1);
 
     lua_getfield(L, 1, "body");
@@ -632,7 +778,8 @@ static int http_request(lua_State* L) {
 
     lua_getfield(L, 1, "content_type");
     const char* ct = lua_isstring(L, -1) ? lua_tostring(L, -1) : nullptr;
-    cinatra::req_content_type content_type = parse_content_type(ct);
+    std::string raw_content_type;
+    cinatra::req_content_type content_type = parse_content_type(L, ct, raw_content_type);
     lua_pop(L, 1);
 
     // timeout (optional, milliseconds; <= 0 leaves cinatra's 60s default)
@@ -654,15 +801,20 @@ static int http_request(lua_State* L) {
     lua_pop(L, 1);
 
     return do_request(L, [url = std::move(url_str), body = std::move(body), content_type,
+                          raw_content_type = std::move(raw_content_type),
                           headers = std::move(headers), http_method,
                           timeout_ms, proxy](cinatra::coro_http_client& client) mutable {
         if (timeout_ms > 0) {
             client.set_req_timeout(std::chrono::milliseconds(timeout_ms));
         }
         apply_proxy(client, proxy);
-        for (auto& [k, v] : headers) {
-            client.add_header(k, v);
+        // A raw MIME type is just a Content-Type header to cinatra (it adds
+        // none of its own once one is set); the keyword types stay with
+        // cinatra. Either way a Content-Type of the caller's own wins.
+        if (!raw_content_type.empty()) {
+            client.add_header("Content-Type", raw_content_type);
         }
+        add_headers(client, headers);
         switch (http_method) {
             case HttpMethod::kPost:
                 return client.async_post(url, std::move(body), content_type);
@@ -670,6 +822,17 @@ static int http_request(lua_State* L) {
                 return client.async_put(url, std::move(body), content_type);
             case HttpMethod::kDelete:
                 return client.async_delete(url, std::move(body), content_type);
+            case HttpMethod::kHead:
+                return client.async_head(url);
+            case HttpMethod::kPatch:
+            case HttpMethod::kOptions:
+                // No verb shortcut in cinatra for these; the generic form
+                // takes the same (content type, content) pair as async_post.
+                return client.async_request(
+                    url,
+                    http_method == HttpMethod::kPatch ? cinatra::http_method::PATCH
+                                                      : cinatra::http_method::OPTIONS,
+                    cinatra::req_context<>{content_type, "", std::move(body)});
             case HttpMethod::kGet:
             default:
                 return client.async_get(url);
@@ -759,9 +922,7 @@ static async_simple::coro::Lazy<void> HttpDownloadFlow(
         InFlightClient in_flight(state, client);  // Close() can abort this hop
         client->set_req_timeout(timeout);
         apply_proxy(*client, proxy);
-        for (auto& [k, v] : headers) {
-            client->add_header(k, v);
-        }
+        add_headers(*client, headers);
 
         auto result = co_await client->async_request(url, cinatra::http_method::GET,
                                                      cinatra::req_context<>{})

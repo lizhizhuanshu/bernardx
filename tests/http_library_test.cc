@@ -100,6 +100,9 @@ public:
 
     void start() { accept_one(); }
 
+    // Head of the most recent request (for asserting on the request line).
+    const std::string& last_head() const { return last_head_; }
+
 private:
     // Multi-shot: each http.request uses a fresh client/connection, so the
     // acceptor re-arms after every hit for the duration of the test.
@@ -108,14 +111,15 @@ private:
         acceptor_.async_accept(*socket, [this, socket](std::error_code ec) mutable {
             if (ec) return;
             accept_one();
-            read_head(socket);
+            read_head(socket, &last_head_);
         });
     }
 
-    static void read_head(const std::shared_ptr<asio::ip::tcp::socket>& socket) {
+    static void read_head(const std::shared_ptr<asio::ip::tcp::socket>& socket,
+                          std::string* head_sink) {
         auto buf = std::make_shared<asio::streambuf>();
         asio::async_read_until(*socket, *buf, "\r\n\r\n",
-            [socket, buf](std::error_code ec, size_t) mutable {
+            [socket, buf, head_sink](std::error_code ec, size_t) mutable {
                 if (ec) return;
                 // read_until may overshoot into the body; consume only the
                 // head, leave the buffered body prefix in the streambuf.
@@ -126,6 +130,7 @@ private:
                 // Content-Length is case-insensitive in principle; lower a copy
                 // and reuse the index into the original head.
                 std::string head = all.substr(0, head_len);
+                if (head_sink) *head_sink = head;
                 std::string lower;
                 lower.reserve(head.size());
                 for (char c : head) {
@@ -155,6 +160,7 @@ private:
     }
 
     asio::ip::tcp::acceptor acceptor_;
+    std::string last_head_;
 };
 
 // Configurable multi-shot HTTP server for http.download tests: accepts any
@@ -485,6 +491,246 @@ TEST_F(HttpLibraryTest, RequestMultipartRejectsNonStringFileEntry) {
         http.request({ url = "http://127.0.0.1:1/x", files = { true } })
     )LUA"));
     EXPECT_NE(r.status, LUA_OK);
+}
+
+// Case-insensitive count of `needle` in `hay` — "how many Content-Type
+// lines went out".
+static size_t CountCI(const std::string& hay, const std::string& needle) {
+    std::string lower;
+    lower.reserve(hay.size());
+    for (char c : hay) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    size_t n = 0;
+    for (auto pos = lower.find(needle); pos != std::string::npos;
+         pos = lower.find(needle, pos + needle.size())) {
+        ++n;
+    }
+    return n;
+}
+
+// method = "HEAD" used to be sent as a plain GET — the whole body came back.
+// It is a real HEAD now: the server below declares 4096 bytes and sends none,
+// so a client that still tried to read the body would run into its timeout.
+TEST_F(HttpLibraryTest, RequestHeadIsSentAsHead) {
+    std::string head;
+    FileServer server(ioc);
+    server.start([&](const std::string& h) {
+        head = h;
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+               "Content-Length: 4096\r\n\r\n";
+    });
+
+    auto r = AWAIT(rt->RunScript(FillScript(R"LUA(
+        local http = require("http")
+        local status, body, err, headers = http.request({
+            url = "http://127.0.0.1:__PORT__/file.bin", method = "head", timeout = 3000 })
+        assert(err == nil, "unexpected error: " .. tostring(err))
+        assert(status == 200, "status " .. tostring(status))
+        assert(body == "", "HEAD returned " .. #body .. " body bytes")
+        assert(headers["content-type"] == "application/octet-stream",
+               "content-type " .. tostring(headers["content-type"]))
+        assert(headers["content-length"] == "4096", "content-length " .. tostring(headers["content-length"]))
+    )LUA", server.port(), "")));
+    ASSERT_EQ(r.status, LUA_OK) << r.error;
+    ASSERT_FALSE(head.empty());
+    EXPECT_EQ(head.rfind("HEAD /file.bin HTTP/1.1\r\n", 0), 0u) << head;
+    EXPECT_EQ(head.find("Content-Length:"), std::string::npos) << head;
+}
+
+// PATCH and OPTIONS had no mapping either and read as GET. Spelling is
+// case-insensitive like the other methods.
+TEST_F(HttpLibraryTest, RequestPatchAndOptionsAreSentAsIs) {
+    EchoServer server(ioc);
+    server.start();
+
+    const char* const inputs[] = {"PATCH", "options"};
+    const char* const wires[] = {"PATCH", "OPTIONS"};
+    for (size_t i = 0; i < 2; ++i) {
+        std::string script = FillScript(R"LUA(
+            local http = require("http")
+            local status, body, err = http.request({
+                url = "http://127.0.0.1:__PORT__/x", method = "__METHOD__", body = "k=v",
+                content_type = "form", timeout = 5000 })
+            assert(err == nil and status == 200 and body == "k=v",
+                   tostring(err) .. " status " .. tostring(status))
+        )LUA", server.port(), "");
+        script.replace(script.find("__METHOD__"), 10, inputs[i]);
+        auto r = AWAIT(rt->RunScript(script));
+        ASSERT_EQ(r.status, LUA_OK) << r.error;
+        ASSERT_FALSE(server.last_head().empty());
+        EXPECT_EQ(server.last_head().rfind(std::string(wires[i]) + " /x HTTP/1.1\r\n", 0), 0u)
+            << server.last_head();
+        EXPECT_NE(server.last_head().find("Content-Type: application/x-www-form-urlencoded\r\n"),
+                  std::string::npos) << server.last_head();
+        EXPECT_NE(server.last_head().find("Content-Length: 3\r\n"), std::string::npos)
+            << server.last_head();
+    }
+}
+
+// A method the library cannot send is a script bug. It used to fall back to a
+// silent GET; now it raises before anything goes out.
+TEST_F(HttpLibraryTest, RequestUnknownMethodRaises) {
+    FileServer server(ioc);
+    server.start([&](const std::string&) { return CannedResponse(200, "OK", {}, "ok"); });
+
+    auto r = AWAIT(rt->RunScript(FillScript(R"LUA(
+        local http = require("http")
+        http.request({ url = "http://127.0.0.1:__PORT__/x", method = "BREW", timeout = 5000 })
+    )LUA", server.port(), "")));
+    EXPECT_NE(r.status, LUA_OK);
+    EXPECT_NE(r.error.find("unsupported method 'BREW'"), std::string::npos) << r.error;
+    EXPECT_EQ(server.hits(), 0);
+}
+
+// A MIME type is not one of the keywords. It used to be dropped, and the
+// request went out with no Content-Type at all; now it is sent verbatim. A
+// Content-Type of the caller's own, in any spelling, still has the last word —
+// exactly one Content-Type line either way.
+TEST_F(HttpLibraryTest, RequestRawContentTypeGoesOutVerbatim) {
+    EchoServer server(ioc);
+    server.start();
+
+    auto r = AWAIT(rt->RunScript(FillScript(R"LUA(
+        local http = require("http")
+        local status, _, err = http.request({
+            url = "http://127.0.0.1:__PORT__/up", method = "POST", body = "x",
+            content_type = "multipart/form-data; boundary=abc123", timeout = 5000 })
+        assert(err == nil and status == 200, tostring(err))
+        local status2, _, err2 = http.request({
+            url = "http://127.0.0.1:__PORT__/up", method = "POST", body = "{}", content_type = "json",
+            headers = { ["content-type"] = "application/ld+json" }, timeout = 5000 })
+        assert(err2 == nil and status2 == 200, tostring(err2))
+        local ok3, err3 = pcall(http.request, {
+            url = "http://127.0.0.1:__PORT__/up", method = "POST", body = "x",
+            content_type = "text/plain\r\nX-Injected: 1" })
+        assert(not ok3 and tostring(err3):find("control byte", 1, true), tostring(err3))
+    )LUA", server.port(), "")));
+    ASSERT_EQ(r.status, LUA_OK) << r.error;
+    // last_head() is the second request: the caller's Content-Type won, alone.
+    ASSERT_FALSE(server.last_head().empty());
+    EXPECT_EQ(CountCI(server.last_head(), "content-type:"), 1u) << server.last_head();
+    EXPECT_NE(server.last_head().find("Content-Type: application/ld+json\r\n"),
+              std::string::npos) << server.last_head();
+
+    // The first one, on its own, verbatim.
+    EchoServer server2(ioc);
+    server2.start();
+    r = AWAIT(rt->RunScript(FillScript(R"LUA(
+        local http = require("http")
+        local status, _, err = http.request({
+            url = "http://127.0.0.1:__PORT__/up", method = "POST", body = "x",
+            content_type = "multipart/form-data; boundary=abc123", timeout = 5000 })
+        assert(err == nil and status == 200, tostring(err))
+    )LUA", server2.port(), "")));
+    ASSERT_EQ(r.status, LUA_OK) << r.error;
+    ASSERT_FALSE(server2.last_head().empty());
+    EXPECT_EQ(CountCI(server2.last_head(), "content-type:"), 1u) << server2.last_head();
+    EXPECT_NE(server2.last_head().find("Content-Type: multipart/form-data; boundary=abc123\r\n"),
+              std::string::npos) << server2.last_head();
+}
+
+// A header line is one line: CR/LF (or any other control byte) in a value, or
+// a space in a name, would splice extra header lines into the request. Those
+// raise, and nothing is sent.
+TEST_F(HttpLibraryTest, RequestRejectsMalformedHeaders) {
+    FileServer server(ioc);
+    server.start([&](const std::string&) { return CannedResponse(200, "OK", {}, "ok"); });
+
+    auto r = AWAIT(rt->RunScript(FillScript(R"LUA(
+        local http = require("http")
+        local ok, err = pcall(http.request, { url = "http://127.0.0.1:__PORT__/x", timeout = 5000,
+            headers = { ["X-Test"] = "a\r\nX-Injected: 1" } })
+        assert(not ok, "value with CRLF accepted")
+        assert(tostring(err):find("control byte in value of 'X-Test'", 1, true), tostring(err))
+        local ok2, err2 = pcall(http.request, { url = "http://127.0.0.1:__PORT__/x", timeout = 5000,
+            headers = { ["X Test"] = "v" } })
+        assert(not ok2 and tostring(err2):find("invalid name 'X Test'", 1, true), tostring(err2))
+        -- a tab is whitespace, a high byte is just a byte: both stay legal
+        local status, _, err3 = http.request({ url = "http://127.0.0.1:__PORT__/x", timeout = 5000,
+            headers = { ["X-Tab"] = "a\tb", ["X-Utf8"] = "\228\184\173" } })
+        assert(err3 == nil and status == 200, tostring(err3))
+    )LUA", server.port(), "")));
+    EXPECT_EQ(r.status, LUA_OK) << r.error;
+    EXPECT_EQ(server.hits(), 1);  // the legal one
+}
+
+// A number key used to be coerced to a string in place — right under
+// lua_next, which then lost its place and skipped whatever came next.
+TEST_F(HttpLibraryTest, RequestSkipsNonStringHeaderNames) {
+    EchoServer server(ioc);
+    server.start();
+
+    auto r = AWAIT(rt->RunScript(FillScript(R"LUA(
+        local http = require("http")
+        local status, _, err = http.request({ url = "http://127.0.0.1:__PORT__/x", timeout = 5000,
+            headers = { [1] = "one", ["X-A"] = "a", [2.5] = "x", ["X-B"] = "b", ["X-C"] = "c",
+                        ["X-Num"] = 42 } })
+        assert(err == nil and status == 200, tostring(err))
+    )LUA", server.port(), "")));
+    ASSERT_EQ(r.status, LUA_OK) << r.error;
+    ASSERT_FALSE(server.last_head().empty());
+    for (const char* line : {"X-A: a\r\n", "X-B: b\r\n", "X-C: c\r\n", "X-Num: 42\r\n"}) {
+        EXPECT_NE(server.last_head().find(line), std::string::npos)
+            << line << "missing from:\n" << server.last_head();
+    }
+}
+
+// The response's headers come back as a 4th value: lower-cased names, and a
+// repeated name as an array in wire order (Set-Cookie can't be joined).
+TEST_F(HttpLibraryTest, RequestReturnsResponseHeaders) {
+    FileServer server(ioc);
+    server.start([&](const std::string&) {
+        return CannedResponse(302, "Found",
+                              {{"Location", "/next"},
+                               {"X-Multi", "a"},
+                               {"X-Multi", "b"},
+                               {"Set-Cookie", "s=1; Path=/"},
+                               {"Set-Cookie", "t=2; Path=/"}},
+                              "");
+    });
+
+    auto r = AWAIT(rt->RunScript(FillScript(R"LUA(
+        local http = require("http")
+        local status, body, err, headers = http.request({
+            url = "http://127.0.0.1:__PORT__/x", timeout = 5000 })
+        assert(err == nil and status == 302 and body == "", tostring(err))
+        assert(type(headers) == "table", type(headers))
+        assert(headers["location"] == "/next", tostring(headers["location"]))
+        assert(headers["content-length"] == "0", tostring(headers["content-length"]))
+        assert(type(headers["x-multi"]) == "table" and #headers["x-multi"] == 2 and
+               headers["x-multi"][1] == "a" and headers["x-multi"][2] == "b")
+        assert(type(headers["set-cookie"]) == "table" and
+               headers["set-cookie"][1] == "s=1; Path=/" and headers["set-cookie"][2] == "t=2; Path=/")
+        local n = 0
+        for _ in pairs(headers) do n = n + 1 end
+        assert(n == 4, "header names: " .. n)
+        -- no response at all (network error): the 4th value is an empty table
+        local s2, b2, e2, h2 = http.request({ url = "http://127.0.0.1:1/", timeout = 5000 })
+        assert(e2 ~= nil and b2 == nil and type(h2) == "table" and next(h2) == nil)
+    )LUA", server.port(), "")));
+    EXPECT_EQ(r.status, LUA_OK) << (r.status == LUA_OK ? "" : r.error);
+}
+
+// Multipart owns its Content-Type (it carries the boundary): a caller's is
+// dropped rather than sent beside it or instead of it.
+TEST_F(HttpLibraryTest, RequestMultipartKeepsItsOwnContentType) {
+    EchoServer server(ioc);
+    server.start();
+
+    auto r = AWAIT(rt->RunScript(FillScript(R"LUA(
+        local http = require("http")
+        local status, _, err = http.request({
+            url = "http://127.0.0.1:__PORT__/up", files = {}, data = { k = "v" },
+            headers = { ["content-type"] = "text/plain", ["X-Test"] = "kept" }, timeout = 5000 })
+        assert(err == nil and status == 200, tostring(err))
+    )LUA", server.port(), "")));
+    ASSERT_EQ(r.status, LUA_OK) << r.error;
+    ASSERT_FALSE(server.last_head().empty());
+    EXPECT_EQ(CountCI(server.last_head(), "content-type:"), 1u) << server.last_head();
+    EXPECT_NE(server.last_head().find("Content-Type: multipart/form-data; boundary="),
+              std::string::npos) << server.last_head();
+    EXPECT_NE(server.last_head().find("X-Test: kept\r\n"), std::string::npos) << server.last_head();
 }
 
 TEST_F(HttpLibraryTest, DownloadSavesBodyToFile) {
