@@ -1,4 +1,5 @@
 #include "http_library.h"
+#include "io_drain.h"
 #include "lua_runtime.h"
 
 #include <gtest/gtest.h>
@@ -39,11 +40,20 @@ protected:
             .Create();
     }
 
+    // What bernard-engine's Release() does once a run is over, in its order:
+    // arm the gate, run the hooks (HttpLibrary::Close() aborts whatever is in
+    // flight), stop the io thread, drain, and only then drop the runtime. A
+    // bare rt.reset() is not enough: io_context::stop() parks the aborted
+    // flows for good, and while a websocket read loop still holds the runtime
+    // it never even reaches ~LuaRuntime (see io_drain.h).
     void TearDown() override {
-        rt.reset();
+        rt->BeginShutdown();
+        rt->RunTeardownHooksSync();
         work.reset();
         ioc.stop();
         if (io_thread.joinable()) io_thread.join();
+        DrainReadyHandlers(ioc);
+        rt.reset();
     }
 
     asio::io_context ioc{1};
