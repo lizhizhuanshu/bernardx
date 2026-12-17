@@ -309,4 +309,54 @@ TEST_F(AsyncIOAbortTest, NormalCloseStillReturnsExitCode) {
     EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(2));
 }
 
+// A finished p:close() must let go of what its exit poll held: the handle, the
+// poll timer and the runtime itself. Until 2026-12-17 the poll closure captured
+// the shared_ptr that owned it, so the chain never died — every p:close() left
+// one handle, one timer, the library state and the runtime behind for the life
+// of the process.
+TEST_F(AsyncIOAbortTest, FinishedCloseLetsGoOfRuntime) {
+    std::weak_ptr<LuaRuntime> alive = rt;
+    auto r = AWAIT(rt->RunScript(R"(
+        local async = require('async')
+        local p = async.exec("exit 7")
+        assert(p:close() == 7)
+    )"));
+    ASSERT_EQ(r.status, LUA_OK) << r.error;
+
+    // The io thread destroys the last poll step's handler once it returns; a
+    // round trip through the io_context puts us behind that.
+    {
+        auto done = std::make_shared<std::promise<void>>();
+        asio::post(ioc, [done] { done->set_value(); });
+        done->get_future().wait();
+    }
+
+    rt.reset();  // closes the state: the userdata goes, and the handle with it
+
+    EXPECT_TRUE(alive.expired()) << "p:close()'s exit poll still holds the runtime";
+}
+
+// The same for a close that is interrupted: abandoning the handle takes the pid
+// away, the next poll reports that, and the chain must then end on its own —
+// nothing of the run may stay pinned until the io_context dies.
+TEST_F(AsyncIOAbortTest, InterruptedClosePollEndsAfterAbandon) {
+    std::weak_ptr<LuaRuntime> alive = rt;
+    ScriptResult r = RunInterrupted(
+        std::string("local async = require('async')\n"
+                    "local p = async.exec('" kSleepShort "')\n"
+                    "return p:close()\n"),
+        [] { return !FindByMarker("sleep 3.321").empty(); });
+    EXPECT_NE(r.status, LUA_OK) << "script should have been interrupted";
+
+    rt->BeginShutdown();
+    rt->RunTeardownHooksSync();  // abandons the handle: its pid is taken away
+    rt.reset();
+
+    // The io thread is still running; the pending poll is due within one
+    // kClosePollInterval.
+    EXPECT_TRUE(WaitUntil([&] { return alive.expired(); }, std::chrono::seconds(2)))
+        << "interrupted p:close(): the exit poll outlived the abandoned handle";
+    EXPECT_TRUE(FindByMarker("sleep 3.321").empty()) << "child left behind";
+}
+
 }  // namespace

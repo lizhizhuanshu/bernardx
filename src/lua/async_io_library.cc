@@ -752,18 +752,27 @@ static int poll_exit(ProcessHandle& h, int64_t* code, std::string* err) {
 // teardown joins the thread (Release blocked for the child's remaining
 // lifetime). Abandoning the handle (library Close / __gc) takes the pid away,
 // and the next poll reports the failure to a runtime that is shutting down.
+//
+// The step must not own itself. The handler scheduled for the next poll is its
+// one owner and hands it on through `next`: a strong capture of the step inside
+// the step kept the whole chain alive for good, and after the last poll one
+// handle, one timer, the library state and the runtime stayed behind for every
+// p:close() — finished or abandoned alike (2026-12-17).
 static void wait_exit_and_resume(std::shared_ptr<ProcessHandle> h,
                                  LuaRuntime::Ptr rt, AsyncHandle yield_handle) {
     auto timer = std::make_shared<asio::steady_timer>(h->state->ioc.get());
     auto step = std::make_shared<std::function<void()>>();
-    *step = [h, rt, yield_handle, timer, step]() mutable {
+    const std::weak_ptr<std::function<void()>> next = step;
+    *step = [h, rt, yield_handle, timer, next]() mutable {
         int64_t exit_code = -1;
         std::string err;
         const int rc = poll_exit(*h, &exit_code, &err);
         if (rc == 0) {
+            // Our caller holds the step, so the lock cannot come back empty.
+            const auto keep = next.lock();
             timer->expires_after(kClosePollInterval);
-            timer->async_wait([step](asio::error_code ec) mutable {
-                if (!ec) (*step)();
+            timer->async_wait([keep](asio::error_code ec) mutable {
+                if (!ec && keep) (*keep)();
             });
             return;
         }
